@@ -103,6 +103,7 @@ docs/                เอกสาร (ดูด้านล่าง)
 - [`docs/spec-review.md`](docs/spec-review.md) — ช่องโหว่ที่พบใน spec ต้นทาง และวิธีปิด
 - [`docs/test-report.md`](docs/test-report.md) — ผลทดสอบพร้อมหลักฐาน
 - [`docs/agent-guide.md`](docs/agent-guide.md) — คู่มือให้ agent เปิด/ปิดและสั่ง Synapta Lab ผ่าน HTTP
+- [`docs/lab-file-sync-design.md`](docs/lab-file-sync-design.md) — ออกแบบ: ผัง/trace/status ของ Lab เป็นไฟล์ JSON (ยังไม่ได้ทำ)
 - [`docs/roadmap.md`](docs/roadmap.md) — ข้อจำกัดที่รู้แล้ว และแผนถัดไป
 
 ## ความปลอดภัย (v0.0.4)
