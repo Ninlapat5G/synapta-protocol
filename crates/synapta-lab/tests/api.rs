@@ -259,8 +259,14 @@ async fn the_page_can_build_a_network_and_send_work_across_it() {
     let (_, routes) = server.call("GET", "/api/nodes/node-a/routes", None).await;
     assert_eq!(routes["node-c"], json!({ "next_hop": "node-b", "hops": 2 }));
 
-    // The trace pages on from where the page left off.
-    let (_, first) = server.call("GET", "/api/trace?after=0&limit=5", None).await;
+    // The trace pages on from where the page left off. A background thread files it, which on a
+    // busy machine may not have run yet when the work is done (seen on app01: 60 events queued,
+    // none filed), so wait for it the way the page polls.
+    let first = server
+        .wait_for("/api/trace?after=0&limit=5", |p| {
+            p["events"].as_array().is_some_and(|e| e.len() == 5)
+        })
+        .await;
     assert_eq!(first["events"].as_array().unwrap().len(), 5);
     let last = first["last"].as_u64().unwrap();
     let (_, next) = server

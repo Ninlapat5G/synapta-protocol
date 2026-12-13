@@ -66,7 +66,8 @@ const MAX_PENDING_PINGS: usize = 200_000;
 const QUEUE: usize = 1 << 20;
 /// Events filed per lock of the buffer.
 const BATCH: usize = 4096;
-/// Pause when the queue is empty: how late, at most, an event shows up on the page.
+/// Pause when the queue is empty: how late an event shows up on the page on an idle machine (a
+/// busy one may not run this thread for seconds).
 const NAP: std::time::Duration = std::time::Duration::from_millis(5);
 
 impl Recorder {
