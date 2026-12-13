@@ -40,14 +40,14 @@
 
 ## สถานะเฟส
 
-ตอนนี้ยังอยู่ในเฟส sandbox (เครื่องเดียว, loopback) จนกว่าระบบจะนิ่ง · การข้ามเครื่องจริงเป็นเฟสถัดไปเสมอ
-เว็บ sandbox Synapta Lab มีแล้วใน v0.0.4 เปิดผ่าน loopback หรือ Tailscale ของเครื่องนี้ได้; node จำลองยังไม่ข้ามเครื่อง
+daemon เริ่มทดสอบ TCP ข้ามเครื่องได้ด้วย CIDR และ IP ของอะแดปเตอร์ที่กำหนดใน `[network]`
+เว็บ Synapta Lab เปิดผ่าน loopback หรือ Tailscale ของเครื่องที่รันได้ และใช้ SimNetwork สำหรับโหนดจำลอง
 
 ## Roadmap (เรียงตามสิ่งที่กันพังได้มากสุด)
 
 1. ~~**Secure channel**~~ — **เสร็จใน v0.0.2:** Noise NN + ลายเซ็น Ed25519 บน handshake hash (`docs/protocol.md`)
-2. **Tailscale transport** — `AddressPolicy::Tailnet` (100.64.0.0/10 + `fd7a:115c:a1e0::/48`) + ตรวจว่า peer มาจาก tailnet จริง
-   (`Transport` trait รองรับแล้ว ไม่ต้องแก้ routing)
+2. **TCP ข้ามเครื่อง** — โหนดฟังหลาย IP และค้นพบ peer จาก seed กับ signed advert ได้แล้ว
+   ทดสอบ relay ข้ามเครื่องผ่าน Radmin แล้วรอบแรก ส่วนการดึงรายชื่อเครื่องจาก Connect และการทดสอบข้ามเครื่องบน LAN/Tailscale ยังอยู่ในเฟส pilot
 3. **ทรัพยากรจริง** — อ่าน cpu/memory จาก host (โหมด `mock` ยังคงไว้สำหรับเทสต์)
 4. **`script.execute`** — executor ที่รัน Syn-Script ใน sandbox ของตัวเอง พร้อมสิทธิ์ต่อ module ตาม `docs/language.md` §10 ของ Syn-Script
 5. **ขยายขนาด** — delta sync มีแล้ว; เพิ่ม pagination, ลด full mesh และ rate limit ต่อ peer
@@ -58,6 +58,6 @@
 ### ข้อจำกัด Lab / relay เพิ่มเติม
 - ยังไม่เพิกถอนบัตรสมาชิกก่อนหมดอายุ และนาฬิกาคลาดกันมีผลต่อ card/envelope
 - job progress events ไม่ข้าม relay แต่ status/result/cancel ใช้ได้
-- Lab ไม่มี login ผู้ใช้ใน tailnet ที่เข้าถึง IP นี้ควบคุมผังเดียวกันได้
-- ผังและ trace ไม่คงอยู่หลังปิด ต้อง Save ผังเอง; trace buffer มีขอบเขตและอาจข้ามรายการ
+- ผู้ใช้ใน tailnet ที่เข้าถึง Lab ควบคุมผัง Simulation ได้ โหมด Real network ใช้ token ของ daemon
+- ผังบันทึกอัตโนมัติ; trace ในหน้าเว็บไม่คงอยู่หลังปิด ส่วน trace ในไฟล์มีขอบเขตและอาจข้ามรายการเมื่อโหลดสูง
 - ไม่มีเพดาน node ที่ UI ไม่ได้แปลว่ารองรับขนาดไม่จำกัด; scenario สำเร็จรูปจำกัด 5,000 node

@@ -13,14 +13,14 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use synapta_core::config::ms;
+use synapta_core::config::{ms, DiscoverySection, Dissemination};
 use synapta_core::identity::{generate_keypair, issue_card, random_bytes, to_hex, unix_now, CardClaims};
 use synapta_core::protocol::message::{Availability, ResourceState};
 use synapta_core::protocol::NodeType;
 use synapta_core::transport::sim::SimNetwork;
 use synapta_core::{NodeConfig, NodeHandle, NodeId, StartOptions};
 use tempfile::TempDir;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 use crate::recorder::Recorder;
 
@@ -139,6 +139,11 @@ pub struct Lab {
     recorder: Arc<Recorder>,
     nodes: Mutex<BTreeMap<NodeId, LabNode>>,
     next_ip: AtomicU32,
+    design_changed: watch::Sender<u64>,
+    dissemination: Dissemination,
+    sync_interval_ms: u64,
+    sync_batch: usize,
+    shared_connection: bool,
 }
 
 impl Lab {
@@ -150,15 +155,62 @@ impl Lab {
             recorder: Recorder::new(TRACE_CAPACITY),
             nodes: Mutex::new(BTreeMap::new()),
             next_ip: AtomicU32::new(0),
+            design_changed: watch::channel(0).0,
+            dissemination: Dissemination::Flood,
+            sync_interval_ms: DiscoverySection::default().sync_interval_ms,
+            sync_batch: 0,
+            shared_connection: true,
         })
+    }
+
+    /// EXPERIMENTAL: how every node started from now on spreads adverts (default `Flood`).
+    pub fn with_dissemination(mut self, mode: Dissemination, sync_interval_ms: u64) -> Self {
+        self.dissemination = mode;
+        self.sync_interval_ms = sync_interval_ms;
+        self
+    }
+
+    /// EXPERIMENTAL bounded catch-up for `AntiEntropy` (0 = no bound, see `discovery.sync_batch`).
+    pub fn with_sync_batch(mut self, sync_batch: usize) -> Self {
+        self.sync_batch = sync_batch;
+        self
+    }
+
+    pub fn with_shared_connection(mut self, enabled: bool) -> Self {
+        self.shared_connection = enabled;
+        self
+    }
+
+    pub(crate) fn shared_connection(&self) -> bool {
+        self.shared_connection
+    }
+
+    /// Mode, sync interval and sync batch every node is started with.
+    pub fn dissemination(&self) -> (Dissemination, u64, usize) {
+        (self.dissemination, self.sync_interval_ms, self.sync_batch)
     }
 
     pub fn recorder(&self) -> &Recorder {
         &self.recorder
     }
 
+    #[cfg(test)]
+    pub(crate) fn recorder_sink(&self) -> synapta_core::trace::TraceSink {
+        self.recorder.sink()
+    }
+
     pub fn network(&self) -> &SimNetwork {
         &self.network
+    }
+
+    /// Subscribe to changes to the persistent topology or its layout.
+    pub fn design_changes(&self) -> watch::Receiver<u64> {
+        self.design_changed.subscribe()
+    }
+
+    pub fn notify_design_changed(&self) {
+        self.design_changed
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     /// Creates a node (key, card) and starts it in its rings.
@@ -180,6 +232,7 @@ impl Lab {
         let handle = self.start(&node, &nodes).await?;
         node.handle = Some(handle);
         nodes.insert(node.setup.id.clone(), node);
+        self.notify_design_changed();
         Ok(())
     }
 
@@ -189,6 +242,7 @@ impl Lab {
             handle.shutdown().await;
         }
         self.network.remove(id);
+        self.notify_design_changed();
         Ok(())
     }
 
@@ -243,6 +297,7 @@ impl Lab {
             self.network.set_rings(&id, setup.rings.clone());
             node.setup = setup;
         }
+        self.notify_design_changed();
         if running {
             self.power_on(&id).await?;
         }
@@ -262,6 +317,7 @@ impl Lab {
                 handle.connect_to(seed);
             }
         }
+        self.notify_design_changed();
         Ok(())
     }
 
@@ -305,6 +361,7 @@ impl Lab {
         }
         stopping.join_all().await;
         self.recorder.clear();
+        self.notify_design_changed();
     }
 
     /// Replaces everything with these nodes. Stops at the first node that cannot be added and
@@ -372,10 +429,12 @@ impl Lab {
 
     fn config_for(&self, node: &LabNode, seeds: &[SocketAddr]) -> Result<NodeConfig, String> {
         let s = &node.setup;
+        // Large in-process simulations can delay heartbeats during connection bursts.
         let quoted = |items: &[String]| items.iter().map(|i| format!("{i:?}")).collect::<Vec<_>>().join(", ");
         let seeds: Vec<String> = seeds.iter().map(ToString::to_string).collect();
         let node_type = serde_json::to_value(s.node_type).map_err(|e| e.to_string())?;
         let availability = serde_json::to_value(s.availability).map_err(|e| e.to_string())?;
+        let dissemination = serde_json::to_value(self.dissemination).map_err(|e| e.to_string())?;
         let mut text = format!(
             r#"
 [node]
@@ -391,6 +450,10 @@ card_file = {card:?}
 
 [discovery]
 seeds = [{seeds}]
+dissemination = {dissemination}
+sync_interval_ms = {sync_interval_ms}
+sync_batch = {sync_batch}
+shared_connection = {shared_connection}
 
 [resources]
 cpu_percent = {cpu}
@@ -400,6 +463,9 @@ availability = {availability}
 
 [limits]
 max_inbound_connections = {MAX_INBOUND}
+
+[timeouts]
+heartbeat_timeout_ms = 10000
 
 [[trust_authority]]
 network = "{NETWORK}"
@@ -416,6 +482,9 @@ public_key = "{authority}"
             key = node.dir.join("node.key"),
             card = node.dir.join("node.card"),
             seeds = quoted(&seeds),
+            sync_interval_ms = self.sync_interval_ms,
+            sync_batch = self.sync_batch,
+            shared_connection = self.shared_connection,
             cpu = s.cpu_percent,
             memory = s.memory_mb,
             max = s.max_concurrent_jobs,

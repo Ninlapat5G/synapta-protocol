@@ -1,17 +1,82 @@
 //! The lab's HTTP API end to end on 127.0.0.1, the way the page uses it.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use synapta_lab::api::Api;
+use synapta_lab::http::Handler;
 use synapta_lab::{http, Lab};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
 const WAIT: Duration = Duration::from_secs(15);
+
+#[tokio::test]
+async fn layout_updates_notify_topology_subscribers() {
+    let lab = Arc::new(Lab::new().unwrap());
+    let api = Api::new(lab.clone());
+    let mut changes = lab.design_changes();
+    let response = api
+        .handle(http::Request {
+            method: "PUT".into(),
+            path: "/api/layout".into(),
+            query: vec![],
+            bearer_token: None,
+            body: br#"{"nodes":{}}"#.to_vec(),
+        })
+        .await;
+    assert_eq!(response.status, 200);
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    let response = api
+        .handle(http::Request {
+            method: "PUT".into(),
+            path: "/api/layout".into(),
+            query: vec![],
+            bearer_token: None,
+            body: b"not json".to_vec(),
+        })
+        .await;
+    assert_eq!(response.status, 400);
+    assert!(!changes.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn journal_may_reuse_snapshot_but_web_requests_are_always_fresh() {
+    let lab = Arc::new(Lab::new().unwrap());
+    let api = Api::new(lab.clone());
+    let id = synapta_core::NodeId::new("sample").unwrap();
+    lab.add_node(synapta_lab::NodeSetup::new(id.clone())).await.unwrap();
+    let request = || http::Request {
+        method: "GET".into(),
+        path: "/api/nodes".into(),
+        query: vec![],
+        bearer_token: None,
+        body: vec![],
+    };
+    let before = api.handle(request()).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&before.body)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    lab.remove_node(&id).await.unwrap();
+    assert_eq!(api.journal_nodes().await.len(), 1);
+    let after = api.handle(request()).await;
+    assert!(serde_json::from_slice::<Value>(&after.body)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(api.journal_nodes().await.is_empty());
+}
 
 struct Server {
     addr: SocketAddr,
@@ -21,11 +86,19 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::with_network_node(None).await
+    }
+
+    async fn with_network_node(network_node: Option<PathBuf>) -> Self {
         let lab = Arc::new(Lab::new().unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
-        tokio::spawn(http::serve(listener, Api::new(lab.clone()), stop.clone()));
+        tokio::spawn(http::serve(
+            listener,
+            Api::with_network_node(lab.clone(), network_node),
+            stop.clone(),
+        ));
         Self { addr, lab, stop }
     }
 
@@ -72,6 +145,71 @@ impl Server {
         self.stop.cancel();
         self.lab.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn real_network_operations_use_the_configured_daemon_and_its_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (private, _) = synapta_core::identity::generate_keypair();
+    std::fs::write(dir.path().join("node.key"), private).unwrap();
+    let path = dir.path().join("node.toml");
+    std::fs::write(
+        &path,
+        r#"
+[node]
+id = "real-node"
+name = "Real Node"
+type = "server"
+listen = "127.0.0.1:0"
+data_dir = "data"
+
+[identity]
+private_key_file = "node.key"
+
+[[capabilities]]
+name = "math.add"
+"#,
+    )
+    .unwrap();
+    let node = synapta_core::start(synapta_core::NodeConfig::load(&path).unwrap())
+        .await
+        .unwrap();
+    let token = synapta_gateway::generate_token();
+    let gateway = synapta_gateway::start(node.clone(), "127.0.0.1:0".parse().unwrap(), token.clone())
+        .await
+        .unwrap();
+    std::fs::write(
+        dir.path().join("runtime.json"),
+        json!({ "node_id": "real-node", "listen": node.listen_addr(), "api": gateway.addr, "pid": 1 }).to_string(),
+    )
+    .unwrap();
+    let server = Server::with_network_node(Some(dir.path().to_owned())).await;
+    let (status, info) = server.call("GET", "/api/info", None).await;
+    assert_eq!((status, info["real_network"].as_bool()), (200, Some(true)));
+    assert_eq!(server.call("GET", "/api/network/status", None).await.0, 401);
+    let raw = |method: &str, route: &str, token: &str, body: &str| {
+        format!(
+            "{method} /api/network/{route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            server.addr,
+            body.len()
+        )
+    };
+    let wrong = server.raw(&raw("GET", "status", &"0".repeat(64), "")).await;
+    assert_eq!(wrong.0, 401);
+    let (status, view) = server.raw(&raw("GET", "status", &token, "")).await;
+    assert_eq!(status, 200);
+    assert_eq!(view["status"]["node"]["node_id"], "real-node");
+    assert_eq!(view["routes"], json!({}));
+    let call = r#"{"capability":"math.add","input":{"a":19,"b":23}}"#;
+    assert_eq!(server.raw(&raw("POST", "invoke", &"0".repeat(64), call)).await.0, 401);
+    assert!(node.executions().is_empty());
+    let (status, invoke) = server.raw(&raw("POST", "invoke", &token, call)).await;
+    assert_eq!(status, 200);
+    assert_eq!(invoke["executed_by"], "real-node");
+    assert_eq!(invoke["result"]["sum"], 42);
+    assert_eq!(server.call("GET", "/api/nodes", None).await.1, json!([]));
+    assert!(node.shutdown().await);
+    gateway.task.await.unwrap();
 }
 
 fn links(nodes: &Value, id: &str) -> Vec<String> {

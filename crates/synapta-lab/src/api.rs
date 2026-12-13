@@ -4,6 +4,9 @@
 //! |------------------------------------------------|-----------------------------------------|
 //! | `GET /`, `/app.js`, `/style.css`               | the page (embedded in the binary)       |
 //! | `GET /api/info`                                | version, network, capability catalog    |
+//! | `GET /api/network/status`                      | authenticated TCP node and routes       |
+//! | `GET /api/network/explain?capability=&target=`   | real network routing dry run            |
+//! | `POST /api/network/invoke`                     | real call `{capability,input,target?}`   |
 //! | `GET /api/nodes`                               | every node, light view (for the map)    |
 //! | `POST /api/nodes`                              | add one node (object) or many (array)   |
 //! | `GET/PUT/DELETE /api/nodes/{id}`               | full status / change setup / remove     |
@@ -22,18 +25,20 @@
 //! | `POST /api/reset`                              | remove every node                       |
 //! | `POST /api/scenarios/{name}`                   | run a preset (`scenarios.rs`)           |
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use synapta_core::execution::builtin;
-use synapta_core::protocol::SOFTWARE_VERSION;
+use synapta_core::protocol::{is_valid_capability_name, SOFTWARE_VERSION};
 use synapta_core::{NodeHandle, NodeId};
+use synapta_gateway::client::{ApiClient, RuntimeInfo, RUNTIME_FILE};
 
 use crate::http::{Handler, Request, Response};
-use crate::lab::{Lab, NodeSetup, PowerOff, NETWORK};
+use crate::lab::{Lab, NodeSetup, NodeView, PowerOff, NETWORK};
 use crate::scenarios;
 
 /// Most trace events one page carries; the page asks again with the new `after`.
@@ -43,9 +48,13 @@ const MAX_JOB_WAIT: Duration = Duration::from_secs(60);
 
 pub struct Api {
     lab: Arc<Lab>,
+    network_node: Option<PathBuf>,
     /// Where the page drew each node. The server only keeps it, so a reload or a second
     /// viewer sees the same map.
     layout: Mutex<Value>,
+    design_error: Mutex<Option<Value>>,
+    design_applied_at: Mutex<Option<String>>,
+    latest_nodes: Mutex<Option<(Instant, Vec<NodeView>)>>,
 }
 
 type Reply = Result<Response, Response>;
@@ -58,10 +67,52 @@ impl Handler for Api {
 
 impl Api {
     pub fn new(lab: Arc<Lab>) -> Arc<Self> {
+        Self::with_network_node(lab, None)
+    }
+
+    pub fn with_network_node(lab: Arc<Lab>, network_node: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             lab,
+            network_node,
             layout: Mutex::new(json!({})),
+            design_error: Mutex::new(None),
+            design_applied_at: Mutex::new(None),
+            latest_nodes: Mutex::new(None),
         })
+    }
+
+    pub fn layout(&self) -> Value {
+        self.layout.lock().unwrap().clone()
+    }
+
+    pub fn set_layout_from_file(&self, value: Value) {
+        *self.layout.lock().unwrap() = value;
+    }
+
+    pub fn design_error(&self) -> Option<Value> {
+        self.design_error.lock().unwrap().clone()
+    }
+
+    pub fn set_design_error(&self, error: Option<Value>) {
+        *self.design_error.lock().unwrap() = error;
+    }
+
+    pub fn design_applied_at(&self) -> Option<String> {
+        self.design_applied_at.lock().unwrap().clone()
+    }
+
+    pub fn mark_design_applied(&self) {
+        *self.design_applied_at.lock().unwrap() = Some(crate::journal::timestamp());
+    }
+
+    /// Reuse a recent web snapshot for the journal without making web requests stale.
+    pub async fn journal_nodes(&self) -> Vec<NodeView> {
+        if let Some((at, nodes)) = self.latest_nodes.lock().unwrap().as_ref() {
+            if at.elapsed() < Duration::from_secs(1) {
+                return nodes.clone();
+            }
+        }
+        self.lab.nodes().await
     }
 
     async fn route(&self, request: Request) -> Reply {
@@ -71,13 +122,41 @@ impl Api {
         match (method.as_str(), segments.as_slice()) {
             ("GET", []) => Ok(Response::file("text/html; charset=utf-8", PAGE)),
             ("GET", ["app.js"]) => Ok(Response::file("text/javascript; charset=utf-8", SCRIPT)),
+            ("GET", ["i18n.js"]) => Ok(Response::file(
+                "text/javascript; charset=utf-8",
+                include_bytes!("web/i18n.js"),
+            )),
             ("GET", ["style.css"]) => Ok(Response::file("text/css; charset=utf-8", STYLE)),
+            ("GET", ["noto-sans-thai-latin.woff2"]) => Ok(Response::file(
+                "font/woff2",
+                include_bytes!("web/noto-sans-thai-latin.woff2"),
+            )),
+            ("GET", ["noto-sans-thai-thai.woff2"]) => Ok(Response::file(
+                "font/woff2",
+                include_bytes!("web/noto-sans-thai-thai.woff2"),
+            )),
+            ("GET", ["noto-sans-thai-OFL.txt"]) => Ok(Response::file(
+                "text/plain; charset=utf-8",
+                include_bytes!("web/noto-sans-thai-OFL.txt"),
+            )),
             ("GET", ["api", "info"]) => {
                 let mut info = info();
                 info["heartbeats"] = json!(self.lab.recorder().heartbeats());
+                info["design_error"] = json!(self.design_error());
+                info["real_network"] = json!(self.network_node.is_some());
+                info["shared_connection"] = json!(self.lab.shared_connection());
+                info["open_sim_connections"] = json!(self.lab.network().open_connection_count());
+                let (mode, sync_interval_ms, sync_batch) = self.lab.dissemination();
+                info["dissemination"] =
+                    json!({ "mode": mode, "sync_interval_ms": sync_interval_ms, "sync_batch": sync_batch });
                 Ok(ok(&info))
             }
-            ("GET", ["api", "nodes"]) => Ok(ok(&self.lab.nodes().await)),
+            (_, ["api", "network", action]) => self.real_network(&method, action, &request).await,
+            ("GET", ["api", "nodes"]) => {
+                let nodes = self.lab.nodes().await;
+                *self.latest_nodes.lock().unwrap() = Some((Instant::now(), nodes.clone()));
+                Ok(ok(&nodes))
+            }
             ("POST", ["api", "nodes"]) => self.add(&request).await,
             ("POST", ["api", "reset"]) => {
                 self.lab.reset().await;
@@ -99,6 +178,7 @@ impl Api {
             ("PUT", ["api", "topology"]) => self.load(&request).await,
             ("PUT", ["api", "layout"]) => {
                 *self.layout.lock().unwrap() = body(&request)?;
+                self.lab.notify_design_changed();
                 Ok(ok(&json!({})))
             }
             ("POST", ["api", "scenarios", name]) => scenarios::run(&self.lab, name, body(&request)?)
@@ -108,6 +188,56 @@ impl Api {
             (_, ["api", "nodes", id, rest @ ..]) => self.node_route(&method, &node_id(id)?, rest, &request).await,
             _ => Err(Response::error(404, format!("no route {method} {}", request.path))),
         }
+    }
+
+    async fn real_network(&self, method: &str, action: &str, request: &Request) -> Reply {
+        let dir = self
+            .network_node
+            .as_ref()
+            .ok_or_else(|| Response::error(404, "start Lab with --network-node to use the real network"))?;
+        let token = request
+            .bearer_token
+            .as_deref()
+            .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| Response::error(401, "enter the node API token"))?;
+        // The daemon rotates its API address and token on restart. Read its current address for
+        // each call and let the daemon authenticate the supplied token.
+        let runtime: RuntimeInfo = std::fs::read_to_string(dir.join(RUNTIME_FILE))
+            .ok()
+            .and_then(|data| serde_json::from_str(&data).ok())
+            .ok_or_else(|| Response::error(503, "start the configured Synapta node"))?;
+        let addr = runtime
+            .api
+            .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+            .ok_or_else(|| Response::error(503, "enable the node's loopback [api] listener"))?;
+        let client = ApiClient::new(addr, token);
+        let reply = match (method, action) {
+            ("GET", "status") => client.get("/network/status").await,
+            ("GET", "explain") => {
+                let capability = request.query_param("capability").unwrap_or_default();
+                if !is_valid_capability_name(capability) {
+                    return Err(Response::error(400, "a valid capability is required"));
+                }
+                let target = request.query_param("target").map(node_id).transpose()?;
+                let target = target.map_or_else(String::new, |id| format!("&target={id}"));
+                client
+                    .get(&format!("/routing/explain?capability={capability}{target}"))
+                    .await
+            }
+            ("POST", "invoke") => {
+                let call: Call = body(request)?;
+                if !is_valid_capability_name(&call.capability) {
+                    return Err(Response::error(400, "a valid capability is required"));
+                }
+                let target = call.target.map_or_else(String::new, |id| format!("?target={id}"));
+                client
+                    .post(&format!("/tools/{}{target}", call.capability), &call.input)
+                    .await
+            }
+            _ => return Err(Response::error(404, "unknown real network route")),
+        };
+        let (status, data) = reply.map_err(|_| Response::error(502, "the node API is unavailable"))?;
+        Ok(Response::json(status, &data))
     }
 
     async fn node_route(&self, method: &str, id: &NodeId, rest: &[&str], request: &Request) -> Reply {
@@ -211,6 +341,7 @@ impl Api {
         }
         let topology: Topology = body(request)?;
         *self.layout.lock().unwrap() = topology.layout;
+        self.lab.notify_design_changed();
         self.lab.load(topology.nodes).await.map_err(conflict)?;
         Ok(ok(&json!({})))
     }

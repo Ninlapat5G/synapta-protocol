@@ -5,7 +5,7 @@
 Protocol ให้ node หลายเครื่องค้นพบกัน ประกาศความสามารถ เลือกเครื่องที่จะทำงาน และส่งงาน / เรียก tool ข้ามเครื่องได้โดยตรง
 ไม่มี server กลาง เขียนด้วย Rust + Tokio
 
-> สถานะ: **v0.0.4 — Proof of Concept** รันได้และทดสอบได้จริงบนเครื่องเดียว (loopback) ยังไม่ใช่ production
+> สถานะ **v0.0.5 — Proof of Concept** เปิดทดสอบ TCP ข้ามเครื่องได้ด้วย `[network]` ส่วน Lab ใช้เครือข่ายจำลอง
 > ข้อจำกัดทั้งหมดอยู่ที่ [`docs/roadmap.md`](docs/roadmap.md)
 
 ## แนวคิด
@@ -21,19 +21,40 @@ Protocol ให้ node หลายเครื่องค้นพบกั�
 
 แตก zip แล้วเปิด `Start-Lab.cmd` เข้า `http://127.0.0.1:7878/` จากเครื่องนี้
 หรือ `http://<IP Tailscale ของเครื่องนี้>:7878/` จากมือถือ เว็บฟังเฉพาะ loopback และ IP Tailscale ของเครื่องนี้
-ไม่มี login ตามขอบเขตตัวจำลองที่ตกลงไว้ ปิดหน้าต่างโปรแกรมเพื่อหยุด
+โหมด Simulation เปิดใช้ได้จาก URL โดยไม่ต้องลงชื่อเข้าใช้ ปิดหน้าต่างโปรแกรมเพื่อหยุด
+เลือก **Language / ภาษา** ที่แถบด้านบนเพื่อสลับไทยกับอังกฤษ Lab จำค่าที่เลือกไว้ในเบราว์เซอร์
+ทั้งสองภาษาใช้ Noto Sans Thai จาก Google Fonts ซึ่งฝังมากับ Lab
 
-เปิดแบบไม่มีหน้าต่าง: `Start-Lab-Hidden.cmd` · ปิด: `Stop-Lab.cmd` (บันทึกผังลง `lab-saved\` ให้ก่อนปิด)
+เปิดแบบไม่มีหน้าต่าง: `Start-Lab-Hidden.cmd` · ปิด: `Stop-Lab.cmd`
 agent สั่งงานผ่าน HTTP ได้ — ดู [`docs/agent-guide.md`](docs/agent-guide.md)
 
 หน้า Scenarios สร้างวงเครือข่ายได้ หน้า Call ส่งงาน เลือกปลายทาง และดูเหตุผลของ routing
+Simulation ใช้ full duplex หนึ่งสายต่อคู่ ในแท็บ **Network** เปิด **Show live links between nodes** เพื่อดูสายบนผัง และดูจำนวนสายกับจำนวนทิศทางที่พร้อมส่งคำขอ
+ในแท็บ **Call** เลือก **From** กับ **Target** ที่เชื่อมตรงกัน แล้วกด **Invoke both ways** เพื่อส่งคำขอสองทางพร้อมกันและดูผลของแต่ละทาง
+ใช้ `synapta-lab --separate-connections` เมื่อต้องการรันเปรียบเทียบกับแบบสองสาย
 ดู trace แบบสดหรือเล่นย้อนหลัง ตัดสาย ดับ node และบันทึก/โหลดผังได้
-ต้อง Save ผังก่อนปิด: node และ trace ไม่คงอยู่หลังปิดโปรแกรม การเล่นย้อน trace ไม่หยุดเวลาของ node
+ผังบันทึกอัตโนมัติใน `lab-topology.json` และโหลดกลับเมื่อเปิดใหม่ ส่วนงานที่ค้างและ trace ในหน้าเว็บไม่คงอยู่; trace ที่บันทึกลงไฟล์แยกยังอ่านได้ การเล่นย้อน trace ไม่หยุดเวลาของ node
 
-Lab ใช้ท่อในหน่วยความจำจำลองสาย แต่ยังทำ handshake เข้ารหัส และ protocol จริงทั้งหมด
-node ไม่เชื่อมต่อเครื่องอื่นจริง รุ่นนี้ใช้ wire 4 จึงต่อกับ v0.0.3 ไม่ได้
+โหมด Simulation ใช้ท่อในหน่วยความจำจำลองสายภายในเครื่อง และทำ handshake เข้ารหัสด้วยโปรโตคอลเดียวกับ daemon
+รุ่นนี้ใช้ wire 4 จึงต่อกับ v0.0.3 ไม่ได้
 ไม่มีเพดาน node ที่หน้าเว็บ แต่ไม่ได้รับประกันขนาดไม่จำกัด (scenario สำเร็จรูปจำกัด 5,000 node)
 ผลเดิม 150 node วงเดียวและ 500 node หลายวงยังไม่ผ่าน ดูข้อจำกัดใน `docs/web-sandbox-plan.md`
+
+### โหมด Real network ใน Lab
+
+สร้าง `synapta-lab` และ `synapta-node` จากชุดเดียวกัน เปิด daemon ตามหัวข้อ [รัน TCP ข้ามเครื่อง](#รัน-tcp-ข้ามเครื่อง) ด้วย config ที่มี `[api]` แล้วเปิด Lab โดยชี้ไปยัง `data_dir` ของ daemon บนเครื่องเดียวกัน
+
+```powershell
+cargo build --release -p synapta-node -p synapta-lab --bins --locked --offline
+.\target\release\synapta-lab.exe --network-node .\data-a
+```
+
+เปิดหน้า Lab เลือก **Real network** แล้ววางค่าใน `data-a/api-token` โหมดนี้แสดง peer ที่ค้นพบ
+IP หลักและ IP สำรอง จำนวน hop และโหนดกลาง เลือก capability และ **Automatic** หรือระบุโหนดปลายทางได้
+ใช้ **Explain route** เพื่อดูการตัดสินใจก่อนส่ง หรือ **Invoke** เพื่อเรียกงานผ่าน TCP จริง
+
+เลือก **Simulation** เพื่อกลับไปยังผังจำลอง โหมด Real network อ่านข้อมูลจาก daemon ที่ชี้ไว้
+ถ้า restart daemon ให้เชื่อมใหม่ด้วย token จากไฟล์ล่าสุด
 
 ## เริ่มเร็ว
 
@@ -61,6 +82,59 @@ synapta --node examples/sandbox/data/node-a explain test.execute
 ```
 
 คำสั่ง CLI ทั้งหมด: `synapta` (ไม่ใส่อะไร) จะแสดงวิธีใช้
+
+### รัน TCP ข้ามเครื่อง
+
+ดู IP ของอะแดปเตอร์ที่ใช้งานด้วย `ipconfig` บน Windows เลือก IP และวงที่เครื่องปลายทางเข้าถึงได้
+ตั้งค่าบนโหนดที่จะเข้าร่วม แล้วให้แต่ละโหนดสร้าง key ของตัวเองและแลกเฉพาะไฟล์ `.pub` สำหรับ `[[trust]]`
+
+```powershell
+cargo build --release -p synapta-node --bins --locked --offline
+.\target\release\synapta-node.exe keygen --out .\pilot-a.key
+.\target\release\synapta-node.exe run --config .\pilot-a.toml
+```
+
+ตัวอย่าง `pilot-a.toml` สำหรับโหนดที่อยู่ทั้ง Ethernet และ Radmin ให้แทน IP และ public key ด้วยค่าจริงของแต่ละเครื่อง
+
+```toml
+[node]
+id = "pilot-a"
+name = "Pilot A"
+type = "server"
+listen = "192.168.10.20:47322"
+data_dir = "data-a"
+
+[identity]
+private_key_file = "pilot-a.key"
+
+[api]
+listen = "127.0.0.1:0"
+
+[network]
+allow = ["192.168.10.0/24", "26.12.34.7/32", "26.12.34.8/32"]
+listen = ["26.12.34.7:47322"]
+
+[discovery]
+seeds = ["26.12.34.8:47322"]
+
+[[trust]]
+node_id = "pilot-b"
+public_key_file = "pilot-b.pub"
+
+[[capabilities]]
+name = "math.add"
+```
+
+`network.allow` เป็น CIDR ของ IP ที่รับและเชื่อม TCP ได้ ใช้ `/32` หรือ `/128` เพื่อจำกัดรายเครื่อง
+ใส่ IP ของอะแดปเตอร์ที่ต้องการเปิดพอร์ตใน `node.listen` และ `network.listen` รวมได้สูงสุด 16 IP/port
+LAN, Radmin, Tailscale และ VPN อื่นใช้ TCP และ routing ของระบบปฏิบัติการ พอร์ต TCP ของโหนดต้องผ่าน firewall ของวงที่เลือก
+สำหรับ IPv6 ใช้รูปแบบ `[ip]:port` กับ IPv6 unicast ที่ใช้ได้จากเครื่องอื่น
+ถ้าไม่มี `[network]` ค่าเริ่มต้นคือ loopback และ HTTP API ฟังที่ loopback ทุกโหมด
+
+โหนดเริ่มค้นพบกันผ่าน `discovery.seeds` หรือ peer ที่เชื่อมเข้ามา แล้วเรียนรู้โหนดที่เชื่อถือได้จาก advert ที่เซ็นแล้ว
+ถ้าปลายทางอยู่นอกวงที่เชื่อมตรงได้ ข้อมูล advert ยังใช้เลือกเส้นทางผ่านโหนดกลางได้
+ใช้ `synapta --node data-a status` ดู peer และ IP ที่ประกาศ และ `synapta --node data-a explain math.add --target pilot-b` ดูจำนวน hop
+การตั้งค่า IP ของ listener อ่านตอนเริ่มโหนด ผลทดสอบจริงอยู่ใน [รายงานทดสอบ](docs/test-report.md#tcp-ข้ามเครื่อง-msi--app01-2026-11-29)
 
 ### เทสต์กับ UTCP SDK ทางการ (Python)
 
@@ -106,10 +180,10 @@ docs/                เอกสาร (ดูด้านล่าง)
 - [`docs/lab-file-sync-design.md`](docs/lab-file-sync-design.md) — ออกแบบ: ผัง/trace/status ของ Lab เป็นไฟล์ JSON (ยังไม่ได้ทำ)
 - [`docs/roadmap.md`](docs/roadmap.md) — ข้อจำกัดที่รู้แล้ว และแผนถัดไป
 
-## ความปลอดภัย (v0.0.4)
+## ความปลอดภัย
 
-- listen และ dial ได้เฉพาะ loopback — `0.0.0.0` ถูกปฏิเสธตั้งแต่ตรวจ config
-- ทุกการเชื่อมต่อต้องผ่าน handshake แบบลายเซ็น Ed25519 สองทาง กับ key ที่อยู่ใน trust list เท่านั้น
+- ค่าเริ่มต้นของ peer TCP คือ loopback โหมดเครือข่ายต้องระบุ IP และ CIDR ชัดเจน
+- ทุกการเชื่อมต่อต้องผ่าน handshake แบบลายเซ็น Ed25519 สองทาง ด้วย key ใน trust list หรือบัตรที่ authority ที่เชื่อถือได้ออกให้
 - ทุก frame หลัง handshake เข้ารหัสและกันแก้ไข/ส่งซ้ำ (Noise NN, ChaCha20-Poly1305) key ใหม่ทุก connection
 - ต่อรอง wire version ใน handshake และผูกไว้ในลายเซ็น — คนกลางหลอกให้ถอยไป version เก่าไม่ได้
 - ก่อนยืนยันตัวตน รับข้อความได้ไม่เกิน 4 KiB

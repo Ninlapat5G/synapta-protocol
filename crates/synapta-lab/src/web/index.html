@@ -9,7 +9,18 @@
 <body>
 <header class="bar">
   <div class="brand"><span class="logo">◈</span> Synapta Lab <span id="version" class="muted"></span></div>
-  <div class="tools" role="toolbar" aria-label="Map tools">
+  <div class="network-switch" role="group" aria-label="Network mode">
+    <button type="button" data-network-mode="simulation" aria-pressed="true" aria-controls="simulation">Simulation</button>
+    <button type="button" data-network-mode="real" aria-pressed="false" aria-controls="real-network">Real network</button>
+  </div>
+  <label class="language-setting">
+    <span>Language</span>
+    <select id="language">
+      <option value="en" lang="en">English</option>
+      <option value="th" lang="th">ไทย</option>
+    </select>
+  </label>
+  <div class="tools" id="simulation-tools" role="toolbar" aria-label="Map tools">
     <button data-tool="select" class="tool active" title="Select and drag (Esc)">Select</button>
     <button data-tool="cable" class="tool" title="Click a node, then a ring, to plug it in">Cable</button>
     <button data-tool="cut" class="tool" title="Click a cable to unplug it">Cut</button>
@@ -21,8 +32,9 @@
   <div class="stats" id="stats"></div>
 </header>
 
-<main class="layout">
+<main class="layout" id="simulation">
   <section class="map-wrap" id="map-wrap">
+    <div id="design-error" role="alert" hidden></div>
     <svg id="map" aria-label="Network map">
       <defs>
         <filter id="glow"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
@@ -52,7 +64,7 @@
     </div>
     <div class="empty" id="empty">
       <p><b>No nodes yet.</b></p>
-      <p>Press <b>+ Ring</b> and <b>+ Node</b>, then use <b>Cable</b> to plug nodes into rings,<br>
+      <p data-i18n-html="empty-guide">Press <b>+ Ring</b> and <b>+ Node</b>, then use <b>Cable</b> to plug nodes into rings,<br>
       or build a ready-made network from the <b>Scenarios</b> tab.</p>
     </div>
   </section>
@@ -83,8 +95,8 @@
           <form id="node-form" class="form">
             <label>Name <input name="name" placeholder="(same as id)"></label>
             <label>Type <select name="node_type">
-              <option>server</option><option>desktop</option><option>mobile</option>
-              <option>embedded</option><option>edge</option><option>client</option></select></label>
+              <option value="server">server</option><option value="desktop">desktop</option><option value="mobile">mobile</option>
+              <option value="embedded">embedded</option><option value="edge">edge</option><option value="client">client</option></select></label>
             <label>Rings <input name="rings" placeholder="home, office"></label>
             <fieldset><legend>Capabilities <span class="muted">(allow: ids or *)</span></legend>
               <div id="cap-list"></div></fieldset>
@@ -94,7 +106,7 @@
               <label>Memory MB <input name="memory_mb" type="number" min="0"></label>
             </div>
             <label>Availability <select name="availability">
-              <option>available</option><option>draining</option><option>unavailable</option></select></label>
+              <option value="available">available</option><option value="draining">draining</option><option value="unavailable">unavailable</option></select></label>
             <button type="submit" class="primary">Apply</button>
             <p class="muted small">Changing rings moves cables live. Any other change restarts the node.</p>
           </form>
@@ -117,8 +129,12 @@
           <button type="submit" data-action="submit">Submit job</button>
           <button type="submit" data-action="explain">Explain only</button>
         </div>
+        <div id="duplex-call" hidden>
+          <button type="submit" id="invoke-duplex" data-action="duplex" aria-describedby="duplex-help" disabled>Invoke both ways</button>
+          <p id="duplex-help" class="muted small"></p>
+        </div>
       </form>
-      <div id="call-result"></div>
+      <div id="call-result" aria-live="polite"></div>
       <h3>Jobs</h3>
       <div id="jobs"><p class="muted small">Jobs you submit show up here.</p></div>
     </div>
@@ -167,12 +183,56 @@
         <label class="button">Load topology<input type="file" id="load" accept="application/json,.json" hidden></label>
         <button id="reset" class="danger">Remove all</button>
       </div>
+      <h3>Connections</h3>
+      <p id="connection-mode"></p>
+      <p id="connection-count" class="muted small"></p>
       <label class="check"><input type="checkbox" id="show-links"> Show live links between nodes</label>
       <button id="arrange">Tidy up the map</button>
       <h3>Rings</h3>
       <table class="table" id="ring-table"></table>
     </div>
   </aside>
+</main>
+
+<main class="real-network" id="real-network" hidden>
+  <div class="real-heading">
+    <h1>Real network</h1>
+    <p id="real-caller" class="muted"></p>
+  </div>
+  <p id="real-setup" class="real-panel" data-i18n-html="real-setup">Start Lab with <code>--network-node &lt;node-data-dir&gt;</code> to connect to a running Synapta node.</p>
+  <form class="real-panel form" id="real-connect" hidden>
+    <label for="real-token">Node API token</label>
+    <input type="password" id="real-token" required autocomplete="off" spellcheck="false" aria-describedby="real-token-help">
+    <p id="real-token-help" class="muted" data-i18n-html="real-token-help">Paste the token from the node’s <code>api-token</code> file.</p>
+    <button class="primary" type="submit">Connect</button>
+  </form>
+  <p id="real-error" role="alert" hidden></p>
+
+  <div id="real-session" hidden>
+    <div class="row gap real-actions">
+      <button type="button" id="real-refresh">Refresh</button>
+      <button type="button" id="real-disconnect">Disconnect</button>
+    </div>
+    <div class="real-grid">
+      <section class="real-panel" aria-labelledby="real-peers-heading">
+        <h2 id="real-peers-heading">Discovered nodes</h2>
+        <ul class="real-peers" id="real-peers"></ul>
+      </section>
+      <section class="real-panel" aria-labelledby="real-call-heading">
+        <h2 id="real-call-heading">Send a call</h2>
+        <form class="form" id="real-call">
+          <label>Capability <select id="real-capability" required></select></label>
+          <label>Target <select id="real-target"></select></label>
+          <label>JSON input <textarea id="real-input" rows="4" spellcheck="false"></textarea></label>
+          <div class="row gap">
+            <button type="submit" value="explain" id="real-explain">Explain route</button>
+            <button type="submit" value="invoke" id="real-invoke" class="primary">Invoke</button>
+          </div>
+        </form>
+        <div id="real-result" aria-live="polite"></div>
+      </section>
+    </div>
+  </div>
 </main>
 
 <footer class="trace" id="trace">
@@ -195,7 +255,7 @@
     <label class="check small"><input type="checkbox" id="hide-adverts"> hide adverts</label>
     <label class="small">Node <select id="trace-node"><option value="">all</option></select></label>
     <button id="trace-clear" class="small">Clear</button>
-    <button id="trace-toggle" class="small" aria-label="Collapse log">▾</button>
+    <button id="trace-toggle" class="small" aria-label="Collapse log" aria-controls="trace-log" aria-expanded="true">▾</button>
   </div>
   <div class="trace-log" id="trace-log">
     <table class="table mono" id="trace-table">
@@ -219,6 +279,7 @@
 </dialog>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="i18n.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

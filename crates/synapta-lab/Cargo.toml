@@ -10,6 +10,7 @@ publish.workspace = true
 # Allocator for the binary: see main.rs.
 mimalloc = { version = "0.1", default-features = false }
 synapta-core.workspace = true
+synapta-gateway.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

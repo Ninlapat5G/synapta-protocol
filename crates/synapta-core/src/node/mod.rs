@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -32,7 +32,7 @@ use crate::routing::paths::{self, Route};
 use crate::routing::RoutingDecision;
 use crate::trace::{TraceSink, Tracer};
 use crate::transport::tcp::TcpTransport;
-use crate::transport::{AddressPolicy, Transport};
+use crate::transport::Transport;
 use state::{NodeState, NodeStateParts};
 
 /// Starts a node from its configuration. Returns once the listener is bound; peers connect in
@@ -45,8 +45,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, String> {
 /// `synapta-node` runs with.
 #[derive(Default, Clone)]
 pub struct StartOptions {
-    /// How the node listens and dials. Default: plain TCP under the loopback policy. The policy
-    /// still applies to the config and to every address learned from adverts either way.
+    /// How the node listens and dials. Defaults to TCP under the configured address policy.
     pub transport: Option<Arc<dyn Transport>>,
     /// Receives a report of every frame sent and received. Default: none (nothing is built).
     pub trace: Option<TraceSink>,
@@ -54,8 +53,8 @@ pub struct StartOptions {
 
 /// [`start`] with a custom transport and/or trace sink.
 pub async fn start_with(config: NodeConfig, options: StartOptions) -> Result<NodeHandle, String> {
-    let policy = AddressPolicy::LoopbackOnly;
-    config.validate(policy).map_err(|errors| errors.join("; "))?;
+    let policy = config.address_policy()?;
+    config.validate(policy.clone()).map_err(|errors| errors.join("; "))?;
     let trust = config.load_trust_store()?;
     let identity = NodeIdentity::load(config.node.id.clone(), &config.identity.private_key_file)?;
     let card = config.load_card()?;
@@ -65,12 +64,21 @@ pub async fn start_with(config: NodeConfig, options: StartOptions) -> Result<Nod
     let (executors, capabilities) = offered_capabilities(&config)?;
     let transport = options
         .transport
-        .unwrap_or_else(|| Arc::new(TcpTransport::new(policy, ms(config.timeouts.connect_ms))));
-    let listener = transport
-        .bind(config.node.listen)
-        .await
-        .map_err(|e| format!("cannot listen on {}: {e}", config.node.listen))?;
-    let listen_addr = listener.local_addr();
+        .unwrap_or_else(|| Arc::new(TcpTransport::new(policy.clone(), ms(config.timeouts.connect_ms))));
+    let extra_listen = config
+        .network
+        .as_ref()
+        .map_or(&[][..], |network| network.listen.as_slice());
+    let mut listeners = Vec::with_capacity(extra_listen.len() + 1);
+    for addr in std::iter::once(&config.node.listen).chain(extra_listen) {
+        let listener = transport
+            .bind(*addr)
+            .await
+            .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+        listeners.push(listener);
+    }
+    let listen_addr = listeners[0].local_addr();
+    let extra_listen = listeners[1..].iter().map(|listener| listener.local_addr()).collect();
 
     let shutdown = CancellationToken::new();
     let tasks = TaskTracker::new();
@@ -99,6 +107,7 @@ pub async fn start_with(config: NodeConfig, options: StartOptions) -> Result<Nod
         policy,
         transport,
         listen_addr,
+        extra_listen,
         incarnation: next_incarnation(&data_dir)?,
         executors,
         capabilities,
@@ -110,7 +119,13 @@ pub async fn start_with(config: NodeConfig, options: StartOptions) -> Result<Nod
     }));
 
     flooding::publish_own_advert(&state);
-    state.tasks.spawn(server::run_listener(state.clone(), listener));
+    let inbound = Arc::new(Semaphore::new(state.config.limits.max_inbound_connections));
+    for listener in listeners {
+        tracing::info!(node = %state.node_id(), listen = %listener.local_addr(), "peer TCP listener bound");
+        state
+            .tasks
+            .spawn(server::run_listener(state.clone(), listener, inbound.clone()));
+    }
     state.tasks.spawn(flooding::run_publisher(state.clone()));
     state.tasks.spawn(run_job_sweeper(state.clone()));
     for seed in seeds {

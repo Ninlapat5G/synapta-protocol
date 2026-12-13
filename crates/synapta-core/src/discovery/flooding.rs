@@ -16,16 +16,23 @@
 //!   (or, if the address changed, hurries the one already waiting), unless it shares no wire
 //!   version with us or its address was given up on recently (`link::GaveUp`).
 //!
+//! - EXPERIMENTAL `discovery.dissemination = "anti_entropy"`: `flood` sends nothing, so adverts
+//!   spread only through `adverts.sync` on each link (at link-up, then every
+//!   `discovery.sync_interval_ms`, see `link::sync_adverts`). Origination, verification,
+//!   storage, expiry and dialling are unchanged. With `discovery.sync_batch` > 0 each exchange
+//!   hands over at most that many adverts per direction, in random order (`sync_batch`).
+//!
 //! Not implemented: areas. Every node links to every node it shares a network with; nodes
 //! further away are reached through relays (`routing::paths`).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::advert;
-use super::link::{self, ensure_dialing, DialTarget};
-use crate::config::ms;
+use super::link;
+use crate::config::{ms, Dissemination};
 use crate::error::ErrorBody;
 use crate::node::state::NodeState;
 use crate::protocol::message::{AdvertVersion, Notification, SignedAdvert, SyncAdvertsResult};
@@ -54,11 +61,9 @@ pub(crate) fn accept_advert(
             return Ok(false);
         }
     }
-    let advert = advert::verify(&signed, &state.trust, state.policy)?;
+    let advert = advert::verify(&signed, &state.trust, &state.policy)?;
     let origin = advert.node_id.clone();
-    let incarnation = advert.incarnation;
     let origin_neighbors = advert.neighbors.clone();
-    let address = advert.address.parse().ok();
     let can_talk = WireRange::SUPPORTED.highest_common(advert.wire).is_some();
     let outcome = state
         .registry
@@ -84,13 +89,8 @@ pub(crate) fn accept_advert(
 
     // A node on another wire version stays in the registry (so status can show it) but is not
     // dialled: every advert it refreshes would otherwise start a handshake that must fail.
-    let linked = state.registry.read().unwrap().is_ready(&origin);
-    if let (false, true, Some(address)) = (linked, can_talk, address) {
-        let target = DialTarget::Learned {
-            id: origin,
-            incarnation,
-        };
-        ensure_dialing(state, address, target, address_changed);
+    if can_talk {
+        link::dial_learned(state, &origin, address_changed);
     }
     Ok(true)
 }
@@ -109,6 +109,9 @@ pub(crate) fn publish_own_advert(state: &Arc<NodeState>) {
 }
 
 fn flood(state: &NodeState, signed: &SignedAdvert, skip: &[&NodeId]) {
+    if state.config.discovery.dissemination == Dissemination::AntiEntropy {
+        return;
+    }
     let links = state.registry.read().unwrap().ready_links();
     for link in links.iter().filter(|l| !skip.contains(&l.peer())) {
         link.notify(Notification::Advert(signed.clone()));
@@ -141,9 +144,16 @@ pub(crate) fn answer_sync(state: &NodeState, theirs: &[AdvertVersion]) -> SyncAd
     let version = |v: &AdvertVersion| (v.incarnation, v.seq);
     let theirs: HashMap<&NodeId, (u64, u64)> = theirs.iter().map(|v| (&v.node_id, version(v))).collect();
     let ours = known_versions(state);
-    let adverts = ours
+    let lacking: Vec<&AdvertVersion> = ours
         .iter()
         .filter(|v| theirs.get(&v.node_id).is_none_or(|t| *t < version(v)))
+        .collect();
+    let lacking = match sync_batch(state) {
+        Some(batch) => first_to_send(lacking, |id| theirs.contains_key(id), batch),
+        None => lacking,
+    };
+    let adverts = lacking
+        .iter()
         .filter_map(|v| signed_advert(state, &v.node_id))
         .collect();
     let ours: HashMap<&NodeId, (u64, u64)> = ours.iter().map(|v| (&v.node_id, version(v))).collect();
@@ -153,6 +163,47 @@ pub(crate) fn answer_sync(state: &NodeState, theirs: &[AdvertVersion]) -> SyncAd
         .map(|(id, _)| (*id).clone())
         .collect();
     SyncAdvertsResult { adverts, want }
+}
+
+/// EXPERIMENTAL bounded catch-up: the most adverts one `adverts.sync` exchange hands over in
+/// each direction, or `None` (flood, plain anti-entropy). A node that joins late asks for every
+/// advert at once; unbounded, the reply is one huge frame and the pushes for `want` overflow the
+/// link's outbound queue. What is left out is still missing at the next sync and goes then.
+pub(crate) fn sync_batch(state: &NodeState) -> Option<usize> {
+    let discovery = &state.config.discovery;
+    (discovery.dissemination == Dissemination::AntiEntropy && discovery.sync_batch > 0).then_some(discovery.sync_batch)
+}
+
+/// Bounded catch-up: up to `batch` of the adverts a peer lacks. Ones it has never seen go first
+/// (it cannot reach those nodes at all), then ones it holds older; a random pick within each.
+fn first_to_send(
+    mut lacking: Vec<&AdvertVersion>,
+    peer_holds: impl Fn(&NodeId) -> bool,
+    batch: usize,
+) -> Vec<&AdvertVersion> {
+    let order = RandomState::new();
+    keep_first(&mut lacking, batch, |v| {
+        (peer_holds(&v.node_id), order.hash_one(&v.node_id))
+    });
+    lacking
+}
+
+/// Up to `batch` of the nodes a peer asked for (`want`), a random pick.
+pub(crate) fn pick_wanted(want: &mut Vec<NodeId>, batch: usize) {
+    let order = RandomState::new();
+    keep_first(want, batch, |id| order.hash_one(id));
+}
+
+/// Keeps the `batch` items with the smallest keys, in no particular order. Leaves a list that
+/// already fits untouched; otherwise a partial selection, not a full sort, since this runs on
+/// every sync. The random hash in the keys (a fresh seed per call) makes peers syncing with the
+/// same node pick different adverts, and keeps a long backlog from leaving the same nodes last.
+fn keep_first<T, K: Ord>(items: &mut Vec<T>, batch: usize, key: impl FnMut(&T) -> K) {
+    if items.len() <= batch {
+        return;
+    }
+    items.select_nth_unstable_by_key(batch, key);
+    items.truncate(batch);
 }
 
 /// How long to wait after an advert before the next one for a change. Each advert goes to
@@ -191,5 +242,45 @@ pub(crate) async fn run_publisher(state: Arc<NodeState>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn versions(names: &[&str]) -> Vec<AdvertVersion> {
+        names
+            .iter()
+            .map(|n| AdvertVersion {
+                node_id: NodeId::new(*n).unwrap(),
+                incarnation: 1,
+                seq: 1,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bounded_catch_up_sends_unseen_adverts_first_in_varying_order() {
+        let all = versions(&["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7"]);
+        // The peer holds older versions of n0..n3 and has never seen n4..n7.
+        let holds = |id: &NodeId| id.as_str() < "n4";
+        let mut picked_sets = HashSet::new();
+        for _ in 0..50 {
+            let picked = first_to_send(all.iter().collect(), holds, 3);
+            assert_eq!(picked.len(), 3);
+            assert!(picked.iter().all(|v| !holds(&v.node_id)), "unseen first");
+            let mut names: Vec<String> = picked.iter().map(|v| v.node_id.to_string()).collect();
+            names.sort();
+            picked_sets.insert(names);
+        }
+        assert!(picked_sets.len() > 1, "the same adverts every time");
+
+        // Once nothing unseen is left, stale ones fill the batch; a large batch sends all.
+        let picked = first_to_send(all[..4].iter().collect(), holds, 3);
+        assert_eq!(picked.len(), 3);
+        assert_eq!(first_to_send(all.iter().collect(), holds, 100).len(), 8);
     }
 }

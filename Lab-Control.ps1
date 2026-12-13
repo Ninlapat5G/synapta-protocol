@@ -1,12 +1,13 @@
 # Starts, stops and checks Synapta Lab without a window.
-#   Lab-Control.ps1 start [-Port 7878] [-NoTailscale]
-#   Lab-Control.ps1 stop          (saves the topology to lab-saved\ first)
+#   Lab-Control.ps1 start [-Port 7878] [-NoTailscale] [-NetworkNode <node-data-dir>]
+#   Lab-Control.ps1 stop
 #   Lab-Control.ps1 status
 # Run it from the folder that holds synapta-lab.exe. Exit code 0 = did what was asked.
 param(
     [Parameter(Mandatory)][ValidateSet('start', 'stop', 'status')][string]$Action,
     [int]$Port = 7878,
-    [switch]$NoTailscale
+    [switch]$NoTailscale,
+    [string]$NetworkNode
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,10 @@ switch ($Action) {
         if (Get-RunningLab) { Write-Output "already running on port $(Get-LabPort)"; exit 0 }
         $arguments = @('--port', $Port)
         if ($NoTailscale) { $arguments += '--no-tailscale' }
+        if ($NetworkNode) {
+            $nodeDir = (Resolve-Path -LiteralPath $NetworkNode).Path
+            $arguments += @('--network-node', ('"{0}"' -f $nodeDir))
+        }
         $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $here `
             -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput (Join-Path $here 'lab.log') -RedirectStandardError (Join-Path $here 'lab.err')
@@ -51,26 +56,24 @@ switch ($Action) {
     'stop' {
         $process = Get-RunningLab
         if (-not $process) { Write-Output 'not running'; exit 0 }
-        # Nodes and trace live only in memory. Keep the topology so a stop is never a loss.
-        try {
-            $topology = Invoke-RestMethod "http://127.0.0.1:$(Get-LabPort)/api/topology" -TimeoutSec 5
-            if ($topology.nodes.Count -gt 0) {
-                $saved = Join-Path $here 'lab-saved'
-                New-Item -ItemType Directory -Force $saved | Out-Null
-                $file = Join-Path $saved ("topology-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-                # No BOM: Set-Content -Encoding utf8 adds one and the lab's JSON parser rejects it on load.
-                [IO.File]::WriteAllText($file, ($topology | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false))
-                Write-Output "topology saved to $file"
-            }
-        } catch {
-            Write-Output "could not save the topology first ($($_.Exception.Message)); stopping anyway"
-        }
+        # Allow pending debounced writes to finish before stopping the hidden process.
+        Start-Sleep -Seconds 2
         Stop-Process -Id $process.Id -Force
         Remove-Item $pidFile, $portFile -ErrorAction SilentlyContinue
         Write-Output 'stopped'
     }
     'status' {
-        if (Get-RunningLab) { Write-Output "running on port $(Get-LabPort)"; exit 0 }
+        if (Get-RunningLab) {
+            Write-Output "running on port $(Get-LabPort)"
+            $statusFile = Join-Path $here 'lab-status.json'
+            if (Test-Path $statusFile) {
+                try {
+                    $status = Get-Content $statusFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ($status.design.error) { Write-Output "topology error: $($status.design.error.message)" }
+                } catch { Write-Output "could not read lab status: $($_.Exception.Message)" }
+            }
+            exit 0
+        }
         Write-Output 'not running'
         exit 3
     }

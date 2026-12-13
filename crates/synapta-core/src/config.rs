@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::identity::{parse_verifying_key, Authority, TrustStore};
 use crate::protocol::message::{Availability, MemberCard};
@@ -21,6 +21,8 @@ pub struct NodeConfig {
     pub identity: IdentitySection,
     #[serde(default)]
     pub api: Option<ApiSection>,
+    #[serde(default)]
+    pub network: Option<NetworkSection>,
     #[serde(default)]
     pub discovery: DiscoverySection,
     #[serde(default)]
@@ -67,12 +69,66 @@ pub struct ApiSection {
     pub listen: SocketAddr,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) const MAX_NODE_ENDPOINTS: usize = 16;
+
+/// Explicit TCP network participation. The local HTTP API always uses loopback.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSection {
+    /// CIDRs for peer TCP listeners and connections.
+    pub allow: Vec<String>,
+    /// Additional local interface endpoints, alongside `node.listen`.
+    #[serde(default)]
+    pub listen: Vec<SocketAddr>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoverySection {
     /// Addresses dialled at start-up. Further peers are learned from their adverts.
     #[serde(default)]
     pub seeds: Vec<SocketAddr>,
+    /// How adverts spread. EXPERIMENTAL: only `flood` is the supported default.
+    #[serde(default)]
+    pub dissemination: Dissemination,
+    /// `anti_entropy` only: how often each link repeats `adverts.sync`.
+    #[serde(default = "default_sync_interval_ms")]
+    pub sync_interval_ms: u64,
+    /// `anti_entropy` only, EXPERIMENTAL bounded catch-up: the most adverts one sync exchange
+    /// hands over in each direction. 0 = no bound (plain anti-entropy).
+    #[serde(default)]
+    pub sync_batch: usize,
+    /// Both peers must opt in to sending requests over the same connection.
+    #[serde(default)]
+    pub shared_connection: bool,
+}
+
+impl Default for DiscoverySection {
+    fn default() -> Self {
+        Self {
+            seeds: Vec::new(),
+            dissemination: Dissemination::default(),
+            sync_interval_ms: default_sync_interval_ms(),
+            sync_batch: 0,
+            shared_connection: false,
+        }
+    }
+}
+
+fn default_sync_interval_ms() -> u64 {
+    1_000
+}
+
+/// Discovery dissemination policy (see `discovery::flooding`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dissemination {
+    /// Push every new advert to all READY peers, who re-flood it (default).
+    #[default]
+    Flood,
+    /// EXPERIMENTAL: no push. Each link runs `adverts.sync` when it comes up and then every
+    /// `sync_interval_ms` (staggered), pulling only the adverts it lacks.
+    AntiEntropy,
 }
 
 /// All durations in milliseconds.
@@ -237,6 +293,13 @@ impl NodeConfig {
         }
     }
 
+    pub fn address_policy(&self) -> Result<AddressPolicy, String> {
+        match &self.network {
+            Some(network) => AddressPolicy::network(&network.allow).map_err(|e| format!("network.allow: {e}")),
+            None => Ok(AddressPolicy::LoopbackOnly),
+        }
+    }
+
     /// Checks everything that can be checked without starting the node.
     /// Returns every problem at once rather than stopping at the first.
     pub fn validate(&self, policy: AddressPolicy) -> Result<(), Vec<String>> {
@@ -246,14 +309,31 @@ impl NodeConfig {
         if let Err(e) = policy.check(&self.node.listen) {
             errors.push(format!("node.listen: {e}"));
         }
+        if let Some(network) = &self.network {
+            if network.listen.len() >= MAX_NODE_ENDPOINTS {
+                errors.push(format!("at most {MAX_NODE_ENDPOINTS} listener endpoints are supported"));
+            }
+            let mut seen = std::collections::HashSet::from([self.node.listen]);
+            for addr in &network.listen {
+                if let Err(e) = policy.check(addr) {
+                    errors.push(format!("network.listen: {e}"));
+                }
+                if !seen.insert(*addr) {
+                    errors.push(format!("network.listen: duplicate endpoint {addr}"));
+                }
+            }
+        }
         if let Some(api) = &self.api {
-            if let Err(e) = policy.check(&api.listen) {
+            if let Err(e) = AddressPolicy::LoopbackOnly.check(&api.listen) {
                 errors.push(format!("api.listen: {e}"));
             }
         }
         for seed in &self.discovery.seeds {
             if let Err(e) = policy.check(seed) {
                 errors.push(format!("discovery.seeds: {e}"));
+            }
+            if seed.port() == 0 {
+                errors.push(format!("discovery.seeds: {seed} has no dialable port"));
             }
         }
 
@@ -303,6 +383,12 @@ impl NodeConfig {
         // A healthy dialer pings every heartbeat interval; the acceptor must not cut it off first.
         if t.idle_timeout_ms <= t.heartbeat_interval_ms {
             errors.push("timeouts.idle_timeout_ms must be greater than heartbeat_interval_ms".into());
+        }
+        if self.discovery.dissemination == Dissemination::AntiEntropy && self.discovery.sync_interval_ms == 0 {
+            errors.push("discovery.sync_interval_ms must be greater than 0".into());
+        }
+        if self.discovery.dissemination == Dissemination::Flood && self.discovery.sync_batch > 0 {
+            errors.push("discovery.sync_batch needs dissemination = \"anti_entropy\"".into());
         }
         if t.advert_max_age_ms <= t.advert_refresh_ms {
             errors.push("timeouts.advert_max_age_ms must be greater than advert_refresh_ms".into());
@@ -409,6 +495,22 @@ mod tests {
     }
 
     #[test]
+    fn network_allows_selected_peer_interfaces_and_keeps_api_local() {
+        let config = format!(
+            "{MINIMAL}\n[network]\nallow = [\"192.168.5.0/24\", \"26.0.0.7/32\"]\nlisten = [\"192.168.5.2:47322\"]\n[discovery]\nseeds = [\"26.0.0.7:47322\"]\n"
+        );
+        let allowed = parse(&config);
+        allowed.validate(allowed.address_policy().unwrap()).unwrap();
+
+        let external_api = parse(&format!("{config}\n[api]\nlisten = \"192.168.5.2:48322\"\n"));
+        let errors = external_api
+            .validate(external_api.address_policy().unwrap())
+            .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("api.listen"), "{errors:?}");
+    }
+
+    #[test]
     fn unknown_keys_are_rejected() {
         assert!(toml::from_str::<NodeConfig>(&format!("{MINIMAL}\n[resources]\ncpu = 5\n")).is_err());
     }
@@ -420,6 +522,23 @@ mod tests {
         ));
         let errors = config.validate(AddressPolicy::LoopbackOnly).unwrap_err();
         assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn dissemination_defaults_to_flood_and_accepts_anti_entropy() {
+        assert_eq!(parse(MINIMAL).discovery.dissemination, Dissemination::Flood);
+        let discovery = |body: &str| format!("{MINIMAL}\n[discovery]\n{body}\n");
+        let experimental = parse(&discovery("dissemination = \"anti_entropy\"\nsync_interval_ms = 250"));
+        assert_eq!(experimental.discovery.dissemination, Dissemination::AntiEntropy);
+        assert_eq!(experimental.discovery.sync_interval_ms, 250);
+        assert!(toml::from_str::<NodeConfig>(&discovery("dissemination = \"gossip\"")).is_err());
+        let zero = parse(&discovery("dissemination = \"anti_entropy\"\nsync_interval_ms = 0"));
+        assert!(zero.validate(AddressPolicy::LoopbackOnly).is_err());
+        let batched = parse(&discovery("dissemination = \"anti_entropy\"\nsync_batch = 64"));
+        assert_eq!(batched.discovery.sync_batch, 64);
+        batched.validate(AddressPolicy::LoopbackOnly).unwrap();
+        let flood_batched = parse(&discovery("sync_batch = 64"));
+        assert!(flood_batched.validate(AddressPolicy::LoopbackOnly).is_err());
     }
 
     #[test]

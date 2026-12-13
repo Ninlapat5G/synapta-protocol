@@ -49,6 +49,10 @@ impl Routes {
             ("GET", ["utcp"]) => Response::json(200, utcp::manual(&self.node.status(), self.api_addr)),
             ("POST", ["tools", capability]) => self.invoke(capability, &request).await,
             ("GET", ["status"]) => to_response(200, &self.node.status()),
+            ("GET", ["network", "status"]) => to_response(
+                200,
+                &json!({ "status": self.node.status(), "routes": self.node.routes() }),
+            ),
             ("GET", ["routing", "explain"]) => self.explain(&request),
             ("GET", ["routing", "decisions"]) => {
                 to_response(200, &json!({ "decisions": self.node.recent_decisions() }))

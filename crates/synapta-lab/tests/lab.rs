@@ -27,6 +27,35 @@ async fn handle(lab: &Lab, name: &str) -> NodeHandle {
 }
 
 #[tokio::test]
+async fn topology_changes_are_reported_from_lab_operations() {
+    let lab = Lab::new().unwrap();
+    let mut changes = lab.design_changes();
+    lab.add_node(node("node-a", &[], &[])).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert!(lab.add_node(node("node-a", &[], &[])).await.is_err());
+    assert!(!changes.has_changed().unwrap());
+    lab.power_off(&id("node-a"), PowerOff::Graceful).await.unwrap();
+    assert!(!changes.has_changed().unwrap());
+    lab.power_on(&id("node-a")).await.unwrap();
+    assert!(!changes.has_changed().unwrap());
+    lab.set_rings(&id("node-a"), vec!["ring".into()]).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    lab.update_node(node("node-a", &["ring"], &["math.add"])).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    lab.remove_node(&id("node-a")).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    lab.load(vec![node("node-b", &[], &[])]).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    lab.reset().await;
+    assert!(changes.has_changed().unwrap());
+}
+
+#[tokio::test]
 async fn nodes_mesh_in_rings_and_reach_across_them() {
     let lab = Lab::new().unwrap();
     lab.add_node(node("node-a", &["home"], &[])).await.unwrap();

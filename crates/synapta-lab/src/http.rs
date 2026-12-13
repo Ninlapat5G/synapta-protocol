@@ -3,8 +3,8 @@
 //!
 //! Separate from the node gateway's server on purpose: that one guards a real node (token,
 //! loopback-only Host). The lab is a simulator the owner opens over loopback or Tailscale, so it
-//! has no login (decided in docs/web-sandbox-plan.md). One guard stays because it costs nothing:
-//! every request that changes something must be `Content-Type: application/json`. A browser
+//! has no login for simulation (docs/web-sandbox-plan.md). Real network requests carry the node
+//! API's bearer token. Every request that changes something must be `Content-Type: application/json`. A browser
 //! will not send that cross-site without asking first (CORS preflight, which this server never
 //! answers), so some other web page open in the same browser cannot drive the lab.
 
@@ -29,6 +29,7 @@ pub struct Request {
     /// Without the query string.
     pub path: String,
     pub query: Vec<(String, String)>,
+    pub bearer_token: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -190,6 +191,9 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, Response> {
         method,
         path,
         query,
+        bearer_token: header("authorization")
+            .and_then(|value| value.trim().strip_prefix("Bearer "))
+            .map(str::to_owned),
         body,
     })
 }
@@ -251,15 +255,20 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     }
 }

@@ -102,7 +102,9 @@ impl Registry {
             .or_insert_with(|| PeerEntry::new(now));
         let address_changed = match &entry.advert {
             Some(current) if current.version() >= advert.version() => return AdvertOutcome::Stale,
-            Some(current) => current.address != advert.address,
+            Some(current) => {
+                current.address != advert.address || current.alternate_addresses != advert.alternate_addresses
+            }
             None => true,
         };
         entry.advert = Some(advert);
@@ -113,21 +115,28 @@ impl Registry {
 
     pub fn set_state(&mut self, node_id: &NodeId, state: PeerState, error: Option<String>, now: Instant) {
         let entry = self.peers.entry(node_id.clone()).or_insert_with(|| PeerEntry::new(now));
+        // A failed attempt on an alternate endpoint must not hide an authenticated link.
+        if entry.link.as_ref().is_some_and(|link| !link.is_closed()) {
+            return;
+        }
         entry.set_state(state, now);
         if error.is_some() {
             entry.last_error = error;
         }
     }
 
-    /// Registers a freshly authenticated link. Refuses if a live link to that peer exists
-    /// (the caller then closes the duplicate connection).
+    /// Registers a freshly authenticated link. Shared connections replace a live link only
+    /// when both ends will prefer the newcomer.
     pub fn attach_link(&mut self, link: LinkHandle, now: Instant) -> bool {
         let entry = self
             .peers
             .entry(link.peer().clone())
             .or_insert_with(|| PeerEntry::new(now));
-        if entry.link.as_ref().is_some_and(|l| !l.is_closed()) {
-            return false;
+        if let Some(current) = entry.link.as_ref().filter(|l| !l.is_closed()) {
+            if !link.supersedes(current) {
+                return false;
+            }
+            current.close("superseded by preferred connection");
         }
         entry.link = Some(link);
         entry.last_error = None;
@@ -137,14 +146,16 @@ impl Registry {
 
     /// Removes `link_id` if it is still the peer's current link. An old link that dies late
     /// must not tear down a newer one.
-    pub fn detach_link(&mut self, node_id: &NodeId, link_id: u64, error: String, now: Instant) {
+    pub fn detach_link(&mut self, node_id: &NodeId, link_id: u64, error: String, now: Instant) -> bool {
         if let Some(entry) = self.peers.get_mut(node_id) {
             if entry.link.as_ref().is_some_and(|l| l.id() == link_id) {
                 entry.link = None;
                 entry.last_error = Some(error);
                 entry.set_state(PeerState::Unavailable, now);
+                return true;
             }
         }
+        false
     }
 
     pub fn ready_link(&self, node_id: &NodeId) -> Option<LinkHandle> {
@@ -190,10 +201,16 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    /// Where to dial `node_id` and which incarnation of it advertised that address.
-    pub fn dial_info(&self, node_id: &NodeId) -> Option<(SocketAddr, u64)> {
+    /// Where to dial `node_id` and which incarnation advertised those endpoints.
+    pub fn dial_info(&self, node_id: &NodeId) -> Option<(Vec<SocketAddr>, u64)> {
         let advert = self.peers.get(node_id)?.advert.as_ref()?;
-        Some((advert.address.parse().ok()?, advert.incarnation))
+        let addresses = advert
+            .address
+            .parse()
+            .into_iter()
+            .chain(advert.alternate_addresses.iter().copied())
+            .collect();
+        Some((addresses, advert.incarnation))
     }
 
     pub fn signed_advert(&self, node_id: &NodeId) -> Option<SignedAdvert> {
@@ -259,6 +276,7 @@ mod tests {
             software_version: SOFTWARE_VERSION.into(),
             wire: WireRange::SUPPORTED,
             address: address.into(),
+            alternate_addresses: Vec::new(),
             incarnation,
             seq,
             capabilities: vec![],

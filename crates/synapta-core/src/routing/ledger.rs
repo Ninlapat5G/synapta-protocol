@@ -197,6 +197,7 @@ mod tests {
             software_version: SOFTWARE_VERSION.into(),
             wire: WireRange::SUPPORTED,
             address: "127.0.0.1:1".into(),
+            alternate_addresses: Vec::new(),
             incarnation: 1,
             seq,
             capabilities: vec![],

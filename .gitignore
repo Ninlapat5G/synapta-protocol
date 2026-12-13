@@ -12,3 +12,7 @@ lab.pid
 lab.port
 lab.log
 lab.err
+lab-topology.json
+lab-topology.json.bad-*
+lab-trace*.jsonl
+lab-status.json

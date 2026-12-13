@@ -119,7 +119,8 @@ routing อัตโนมัติจะลองเครื่องถัด
 
 `crates/synapta-lab` ฝังเว็บ HTML/JS/CSS และใช้ HTTP server แยกจาก gateway ของ node
 Lab เป็น authority ออกบัตรให้ node ใหม่ ใช้ SimNetwork และท่อในหน่วยความจำ
-daemon ปกติยังใช้ TCP loopback; เฉพาะเว็บ lab ฟังเพิ่มบน Tailscale IP ของเครื่องนี้ได้
+daemon ใช้ TCP loopback เป็นค่าเริ่มต้น และเปิดหลาย IP ได้ด้วย `[network]`
+เว็บ Lab ฟังเพิ่มบน Tailscale IP ของเครื่องที่รันได้ ส่วนโหนดของ Lab ใช้ SimNetwork
 ทุก node ใน lab ใช้ handshake/framing/เข้ารหัสจริง executor และตัวเลขทรัพยากรยังเป็น mock
 
 `start_with` รับ transport และ trace sink ผ่าน StartOptions Recorder รับ frame/link events ลง ring buffer

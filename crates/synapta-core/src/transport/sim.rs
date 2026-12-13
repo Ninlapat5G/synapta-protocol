@@ -9,8 +9,8 @@
 //! the way a pulled cable behaves, so the nodes find out through their own heartbeats and
 //! timeouts rather than from a clean close.
 //!
-//! Why pipes and not loopback TCP: every pair of nodes holds two connections, so a ring of 150
-//! needs ~44,000. Windows managed about 74 new loopback connections a second here (measured),
+//! Why pipes and not loopback TCP: a ring of 150 can need more than 11,000 connections.
+//! Windows managed about 74 new loopback connections a second here (measured),
 //! so a big ring spent minutes connecting and handshakes timed out — the OS, not the protocol,
 //! was being tested. Addresses are still loopback addresses (127.x.y.z:port), given out by the
 //! network; no OS socket is opened.
@@ -57,7 +57,7 @@ struct NetState {
 
 struct ListenerEntry {
     node: NodeId,
-    incoming: mpsc::Sender<(DuplexStream, SocketAddr)>,
+    incoming: mpsc::Sender<(SimStream, SocketAddr)>,
 }
 
 struct OpenConn {
@@ -151,10 +151,15 @@ impl SimNetwork {
         state.conns.values().map(|c| (c.from.clone(), c.to.clone())).collect()
     }
 
-    fn open(self: &Arc<Self>, from: &NodeId, to: &NodeId) -> (u64, Arc<AtomicBool>) {
+    pub fn open_connection_count(&self) -> usize {
+        self.state.lock().unwrap().conns.len()
+    }
+
+    fn open(self: &Arc<Self>, from: &NodeId, to: &NodeId) -> Arc<SimConnection> {
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
-        let cut = Arc::new(AtomicBool::new(false));
-        self.state.lock().unwrap().conns.insert(
+        let mut state = self.state.lock().unwrap();
+        let cut = Arc::new(AtomicBool::new(!state.share_ring(from, to)));
+        state.conns.insert(
             id,
             OpenConn {
                 from: from.clone(),
@@ -162,7 +167,11 @@ impl SimNetwork {
                 cut: cut.clone(),
             },
         );
-        (id, cut)
+        Arc::new(SimConnection {
+            cut,
+            id,
+            network: Arc::downgrade(self),
+        })
     }
 }
 
@@ -190,6 +199,12 @@ impl SimTransport {
 }
 
 impl Transport for SimTransport {
+    fn can_dial(&self, addr: SocketAddr, peer: Option<&NodeId>) -> bool {
+        let state = self.network.state.lock().unwrap();
+        let peer = peer.or_else(|| state.listeners.get(&addr).map(|listener| &listener.node));
+        peer.is_none_or(|peer| state.share_ring(&self.node, peer))
+    }
+
     fn dial(&self, addr: SocketAddr) -> BoxFuture<'_, io::Result<BoxedConnection>> {
         Box::pin(async move {
             self.check(&addr)?;
@@ -207,15 +222,19 @@ impl Transport for SimTransport {
                 return Err(self.unreachable(addr).await);
             };
             let (ours, theirs) = tokio::io::duplex(PIPE_BYTES);
+            let connection = self.network.open(&self.node, &target);
             incoming
-                .try_send((theirs, from))
+                .try_send((
+                    SimStream {
+                        inner: theirs,
+                        connection: connection.clone(),
+                    },
+                    from,
+                ))
                 .map_err(|_| io::Error::new(io::ErrorKind::ConnectionRefused, format!("{addr} is not accepting")))?;
-            let (id, cut) = self.network.open(&self.node, &target);
             Ok(Box::new(SimStream {
                 inner: ours,
-                cut,
-                id,
-                network: Arc::downgrade(&self.network),
+                connection,
             }) as BoxedConnection)
         })
     }
@@ -252,7 +271,7 @@ impl Transport for SimTransport {
 }
 
 struct SimListener {
-    accepted: mpsc::Receiver<(DuplexStream, SocketAddr)>,
+    accepted: mpsc::Receiver<(SimStream, SocketAddr)>,
     local_addr: SocketAddr,
     network: Weak<SimNetwork>,
 }
@@ -281,11 +300,13 @@ impl Drop for SimListener {
     }
 }
 
-/// The dialling end of a connection. Once cut it swallows writes and never completes a read,
-/// so neither end receives anything more. Every connection is dialled through some node's
-/// transport, so silencing this end silences the pair.
+/// Both ends share the cut state, so closing either end of a cut connection stays silent.
 struct SimStream {
     inner: DuplexStream,
+    connection: Arc<SimConnection>,
+}
+
+struct SimConnection {
     cut: Arc<AtomicBool>,
     id: u64,
     network: Weak<SimNetwork>,
@@ -293,7 +314,7 @@ struct SimStream {
 
 impl SimStream {
     fn is_cut(&self) -> bool {
-        self.cut.load(Ordering::Relaxed)
+        self.connection.cut.load(Ordering::Relaxed)
     }
 }
 
@@ -303,7 +324,12 @@ impl AsyncRead for SimStream {
             // No waker is registered: this read stays pending for as long as the stream lives.
             return Poll::Pending;
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let filled = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(read, Poll::Ready(Ok(()))) && buf.filled().len() == filled && self.is_cut() {
+            return Poll::Pending;
+        }
+        read
     }
 }
 
@@ -330,7 +356,7 @@ impl AsyncWrite for SimStream {
     }
 }
 
-impl Drop for SimStream {
+impl Drop for SimConnection {
     fn drop(&mut self) {
         if let Some(network) = self.network.upgrade() {
             network.state.lock().unwrap().conns.remove(&self.id);
@@ -402,6 +428,9 @@ mod tests {
         assert!(tokio::time::timeout(silent, dialled.read(&mut buf)).await.is_err());
 
         drop(dialled);
+        assert!(tokio::time::timeout(silent, served.read(&mut buf)).await.is_err());
+        assert_eq!(network.open_connection_count(), 1);
+        drop(served);
         assert!(network.open_connections().is_empty());
     }
 

@@ -21,7 +21,7 @@ use crate::lab::{CapabilitySetup, Lab, NodeSetup, PowerOff};
 pub const NAMES: &[&str] = &["rings", "burst", "crash_during_jobs", "cut_bridge"];
 
 /// Upper bounds so a typo cannot ask for a million nodes or calls.
-const MAX_NODES: usize = 5_000;
+pub const MAX_NODES: usize = 5_000;
 const MAX_CALLS: usize = 10_000;
 
 pub async fn run(lab: &Lab, name: &str, params: Value) -> Result<Value, String> {

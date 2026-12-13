@@ -63,6 +63,8 @@ pub struct Session {
     pub peer: NodeId,
     pub sealer: Sealer,
     pub opener: Opener,
+    /// Both peers opted in. The shared Noise hash breaks ties between sessions.
+    pub(crate) shared_rank: Option<[u8; 32]>,
 }
 
 /// Dialing side. `expected` is the node id we meant to reach, when known (learned from an
@@ -71,6 +73,15 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     params: &HandshakeParams<'_>,
     expected: Option<&NodeId>,
+) -> Result<Session, ErrorBody> {
+    dial_with_mode(stream, params, expected, false).await
+}
+
+pub(crate) async fn dial_with_mode<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    params: &HandshakeParams<'_>,
+    expected: Option<&NodeId>,
+    shared_connection: bool,
 ) -> Result<Session, ErrorBody> {
     let own_id = &params.identity.node_id;
     let mut wire = Wire::new(stream, params.max_frame_bytes);
@@ -118,7 +129,7 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
             .fail(ErrorCode::HandshakeFailed, "invalid key exchange message".into())
             .await;
     }
-    let hash = noise.get_handshake_hash().to_vec();
+    let hash: [u8; 32] = noise.get_handshake_hash().try_into().expect("Noise SHA-256 hash");
     wire.encrypt(noise)?;
 
     let proof = match wire.receive().await? {
@@ -144,13 +155,15 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
         return wire.fail(ErrorCode::HandshakeFailed, msg).await;
     }
 
+    let shared_connection = shared_connection && proof.shared_connection;
     wire.send(Frame::HelloFinish(HelloFinish {
         signature: params.identity.sign(&transcript.signed_by("dialer")),
+        shared_connection,
     }))
     .await?;
 
     match wire.receive().await? {
-        Frame::Welcome => wire.into_session(ack.node_id),
+        Frame::Welcome => wire.into_session(ack.node_id, shared_connection.then_some(hash)),
         Frame::Error(error) => Err(error),
         other => {
             wire.fail(ErrorCode::HandshakeFailed, unexpected("Welcome", &other))
@@ -163,6 +176,14 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     params: &HandshakeParams<'_>,
+) -> Result<Session, ErrorBody> {
+    accept_with_mode(stream, params, false).await
+}
+
+pub(crate) async fn accept_with_mode<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    params: &HandshakeParams<'_>,
+    shared_connection: bool,
 ) -> Result<Session, ErrorBody> {
     let own_id = &params.identity.node_id;
     let mut wire = Wire::new(stream, params.max_frame_bytes);
@@ -201,7 +222,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         card: params.card.cloned(),
     }))
     .await?;
-    let hash = noise.get_handshake_hash().to_vec();
+    let hash: [u8; 32] = noise.get_handshake_hash().try_into().expect("Noise SHA-256 hash");
     wire.encrypt(noise)?;
 
     let transcript = Transcript {
@@ -212,6 +233,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     };
     wire.send(Frame::HelloProof(HelloProof {
         signature: params.identity.sign(&transcript.signed_by("acceptor")),
+        shared_connection,
     }))
     .await?;
 
@@ -231,7 +253,10 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         return wire.fail(ErrorCode::HandshakeFailed, msg).await;
     }
     wire.send(Frame::Welcome).await?;
-    wire.into_session(hello.node_id)
+    wire.into_session(
+        hello.node_id,
+        (shared_connection && finish.shared_connection).then_some(hash),
+    )
 }
 
 fn noise_builder() -> snow::Builder<'static> {
@@ -310,11 +335,16 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Wire<'a, S> {
         Ok(())
     }
 
-    fn into_session(self, peer: NodeId) -> Result<Session, ErrorBody> {
+    fn into_session(self, peer: NodeId, shared_rank: Option<[u8; 32]>) -> Result<Session, ErrorBody> {
         let (mut sealer, mut opener) = self.keys.expect("handshake finishes encrypted");
         sealer.set_max_frame_bytes(self.max_frame_bytes);
         opener.set_max_frame_bytes(self.max_frame_bytes);
-        Ok(Session { peer, sealer, opener })
+        Ok(Session {
+            peer,
+            sealer,
+            opener,
+            shared_rank,
+        })
     }
 
     async fn write(&mut self, frame: &Frame) -> Result<(), FrameError> {

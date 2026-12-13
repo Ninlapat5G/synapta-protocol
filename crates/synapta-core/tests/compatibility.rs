@@ -116,6 +116,7 @@ async fn a_node_on_another_wire_version_is_known_but_not_dialled() {
         software_version: "9.0.0".into(),
         wire: newer_wire,
         address: listener.local_addr().unwrap().to_string(),
+        alternate_addresses: Vec::new(),
         incarnation: 1,
         seq: 1,
         capabilities: vec![],

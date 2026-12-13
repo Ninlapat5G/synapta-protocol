@@ -11,7 +11,9 @@
 //! | `listen`   | which addresses the web page may listen on                 |
 
 pub mod api;
+pub mod design_file;
 pub mod http;
+pub mod journal;
 pub mod lab;
 pub mod listen;
 pub mod recorder;

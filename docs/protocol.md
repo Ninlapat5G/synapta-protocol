@@ -153,8 +153,11 @@ best effort: คิวเต็มจะทิ้ง event แต่สถาน
 ```
 
 - ลายเซ็นครอบ `"synapta-advert\n" + payload` — เซ็น **string** ไม่ใช่ struct ที่ serialize ใหม่ จึงไม่ขึ้นกับรูปแบบ JSON
-- รับเฉพาะเมื่อ: เซ็นด้วย key ของ `node_id` ใน trust list หรือ key ที่รับจากบัตรสมาชิก · address ผ่าน `AddressPolicy` ·
-  `(incarnation, seq)` ใหม่กว่าที่มี (ช่วง `wire` ไม่ใช่เงื่อนไข — ใช้ตัดสินแค่ว่าจะ dial หรือไม่)
+- โหนดที่ฟังหลาย IP ประกาศ `alternate_addresses` เพิ่มเป็น array ของ socket addresses ด้วย ลายเซ็นครอบทั้ง `address` และ `alternate_addresses`
+- รับ advert จาก key ของ `node_id` ใน trust list หรือจากบัตรสมาชิก โดย endpoint ต้องมี IP unicast และพอร์ตที่ใช้ได้
+  รับเฉพาะ `(incarnation, seq)` ที่ใหม่กว่าเดิม และตรวจก่อน dial ว่าช่วง `wire` ตรงกัน
+- โหมด loopback รับเฉพาะ advert ที่ระบุ loopback โหมด `[network]` เก็บ advert จากวงอื่นไว้ใช้หา relay ได้
+  การ dial ตรงใช้ endpoint ที่ผ่าน `network.allow` และตรวจ Node ID ของ peer ใน handshake
 - advert ของตัวเองที่วนกลับมา ทิ้งก่อนตรวจ
 
 ## Error

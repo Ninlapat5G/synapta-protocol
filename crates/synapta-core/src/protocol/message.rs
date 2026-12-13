@@ -26,11 +26,12 @@ pub enum Frame {
     HelloFinish(HelloFinish),
     Welcome,
     // --- after the handshake ---
-    /// Dialer → acceptor. Answered by exactly one `Response` with the same id.
+    /// A request initiator sends this frame and gets one `Response` with the same id.
+    /// The dialer initiates by default. Both endpoints may initiate in shared mode.
     Request(RequestFrame),
-    /// Acceptor → dialer.
+    /// From the endpoint serving the request.
     Response(ResponseFrame),
-    /// Acceptor → dialer, unsolicited (job progress for jobs this dialer submitted).
+    /// Unsolicited progress for a job the peer submitted on this connection.
     Event(Event),
     /// Dialer → acceptor, one-way (link-state advert flooding).
     Notify(Notification),
@@ -90,6 +91,8 @@ pub struct MemberCard {
 pub struct HelloProof {
     /// Acceptor's signature over the handshake transcript, hex.
     pub signature: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_connection: bool,
 }
 
 /// Dialer → acceptor, encrypted.
@@ -97,6 +100,8 @@ pub struct HelloProof {
 pub struct HelloFinish {
     /// Dialer's signature over the handshake transcript, hex.
     pub signature: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_connection: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -331,6 +336,9 @@ pub struct NodeAdvert {
     pub wire: WireRange,
     /// Address other nodes dial to reach this node.
     pub address: String,
+    /// Additional TCP listener endpoints for a node attached to several networks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_addresses: Vec<std::net::SocketAddr>,
     /// Changes on every process start (start time in ms). Together with `seq` this orders
     /// adverts so a restarted node's fresh adverts beat the ones it sent before restarting.
     pub incarnation: u64,

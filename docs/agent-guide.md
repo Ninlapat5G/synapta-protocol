@@ -1,7 +1,7 @@
 # คู่มือให้ agent คุม Synapta Lab
 
 สำหรับ agent (เช่น ซิน) ที่ต้องเปิด/ปิด Lab และสั่งงานผ่าน HTTP โดยไม่ต้องเปิดหน้าเว็บ
-Lab คือตัวจำลองในหน่วยความจำ: node, ผัง และ trace **หายเมื่อปิดโปรแกรม**
+Lab คือตัวจำลองในหน่วยความจำ: ผังบันทึกลงไฟล์อัตโนมัติ ส่วนงานที่ค้างและ trace ในหน้าเว็บหายเมื่อปิดโปรแกรม
 
 ทุกตัวอย่างใช้ `http://127.0.0.1:7878` (พอร์ตเริ่มต้น) — ใช้พอร์ตตามที่เปิดจริง
 
@@ -14,12 +14,26 @@ Lab คือตัวจำลองในหน่วยความจำ: no
 | เปิด (ไม่มีหน้าต่าง) | `Start-Lab-Hidden.cmd` | พิมพ์ URL + pid · ถ้ารันอยู่แล้วบอก "already running" (exit 0) ไม่เปิดซ้ำ |
 | เปิดพอร์ตอื่น / ไม่เปิดทาง Tailscale | `Start-Lab-Hidden.cmd -Port 7990 -NoTailscale` | |
 | สถานะ | `powershell -NoProfile -File Lab-Control.ps1 status` | exit 0 = รันอยู่ · exit 3 = ไม่ได้รัน |
-| ปิด | `Stop-Lab.cmd` | **บันทึกผังลง `lab-saved\topology-<เวลา>.json` ก่อน** แล้วค่อยปิด (ถ้าไม่มี node ไม่บันทึก) |
+| ปิด | `Stop-Lab.cmd` | รอให้การบันทึกผังอัตโนมัติทำงานแล้วปิด |
 
 - เปิดไม่ขึ้น (พอร์ตชน ฯลฯ) → exit 1 และเหตุผลอยู่ใน `lab.err`
 - ปิดได้เฉพาะ Lab ของโฟลเดอร์นี้ (ตรวจ path ของ exe กับ `lab.pid`) ไม่ฆ่าโปรเซสอื่น
 - **ก่อนปิดให้ถามเจ้าของ** ถ้าเขากำลังทดลองอยู่ — trace และสถานะการทำงานหายแม้ผังจะถูกเก็บ
-- เปิดเครื่องใหม่แล้ว Lab ไม่ขึ้นเอง ต้องสั่งเปิดใหม่ · โหลดผังเดิมกลับด้วยข้อ 4
+- เปิดเครื่องใหม่แล้ว Lab ไม่ขึ้นเอง ต้องสั่งเปิดใหม่ · ผังเดิมโหลดกลับอัตโนมัติ
+
+## ทำงานผ่านไฟล์
+
+ไฟล์อยู่ข้าง `synapta-lab.exe` หรือในโฟลเดอร์ที่กำหนดด้วย `--state-dir <path>`:
+
+- `lab-topology.json`: ผังรูปแบบเดียวกับ `GET /api/topology` แก้เป็น UTF-8 ไม่มี BOM; เขียนไฟล์ชั่วคราวแล้วแทนที่ไฟล์เดิมเพื่อหลีกเลี่ยงการอ่านไฟล์ที่เขียนค้าง ใช้ `{"nodes":[]}` เมื่อต้องการลบทุก node
+- `lab-status.json`: สถานะล่าสุด ดู `updated_at` และ `design.error` ก่อนเชื่อว่าผังถูกนำไปใช้ ถ้า JSON ผิดหรือ node ซ้ำ ผังเดิมยังทำงานอยู่ แก้ไฟล์แล้วรอให้ error หาย
+- `lab-trace.jsonl`: หนึ่งเหตุการณ์ต่อบรรทัด มี `run_id` และ `seq`; `gap` หมายถึง buffer ทิ้งเหตุการณ์ และ `queue_dropped` หมายถึงคิวต้นทางทิ้งเหตุการณ์ เมื่อครบ 50 MB จะหมุนไป `lab-trace.1.jsonl` ไฟล์เก่าจะถูกแทนที่
+
+การแก้ `rings` มีผลสด การแก้ค่าอื่นทำให้ node นั้นเริ่มใหม่และงานค้างบน node หาย ส่วนตำแหน่ง layout ที่แก้ผ่านไฟล์ต้องรีเฟรชหน้าเว็บจึงเห็น ระหว่างรัน node ใหม่เปิดอยู่; สถานะเปิด/ดับและคำสั่งชั่วคราวไม่ได้บันทึกในผัง
+
+Lab เผื่อเวลาตอบ heartbeat 10 วินาทีเพื่อรองรับช่วงเชื่อมต่อหนาแน่นในโปรเซสเดียว จึงอาจใช้เวลามากกว่ารุ่นก่อนในการสังเกต node ที่ดับแบบ crash
+
+ใช้ state directory แยกเมื่อเปิด Lab หลาย instance และหลีกเลี่ยงการแก้ผังจากหลายที่พร้อมกัน ผู้ที่เขียนโฟลเดอร์นี้ได้สามารถควบคุม Lab ได้เหมือนผู้ใช้ HTTP API สิทธิ์ขึ้นอยู่กับ ACL ของโฟลเดอร์
 
 ## 2. กติกาของ API
 
@@ -70,7 +84,7 @@ Invoke-RestMethod http://127.0.0.1:7878/api/scenarios/rings -Method Post -Header
 | ยกเลิกงาน | `POST /api/nodes/<caller>/jobs/<executor>/<job_id>/cancel` |
 
 - `target` ว่าง = ให้ routing เลือกเอง · ใส่ `"target":"r2-n1"` = บังคับปลายทาง
-- capability ที่มีให้เรียก: `GET /api/info` → `catalog` (เช่น `math.add`, `system.echo`, `test.execute`)
+- `GET /api/info` ให้ `catalog` ของ capability (เช่น `math.add`, `system.echo`, `test.execute`) และ `shared_connection` กับ `open_sim_connections` สำหรับตรวจโหมดและจำนวนสายจำลองที่เปิดอยู่
 - `test.execute` ใช้ `input` แบบ `{"suite":"smoke","steps":20,"step_ms":200}`
 
 ## 5. ดู "ทำไม routing เลือกเครื่องนั้น"
@@ -99,8 +113,23 @@ Invoke-RestMethod http://127.0.0.1:7878/api/scenarios/rings -Method Post -Header
 2. `GET /api/info` ได้ `version` และ `catalog`
 3. `POST /api/scenarios/rings` ตามด้วยรอ 3 วินาที → `POST /api/nodes/r1-n1/invoke` ได้ `ok.output.sum`
 
-## เรื่องที่ Lab ทำไม่ได้ (อย่าสัญญาเกินจริง)
+## ขอบเขต Simulation
 
-- node ไม่เชื่อมเครื่องจริง ท่อเป็นในหน่วยความจำ (handshake เข้ารหัสและ protocol ทำจริง)
-- ไม่มีสิทธิ์/ล็อกอิน: ใครเข้า URL ได้ก็สั่งได้ จึงฟังเฉพาะ loopback และ IP Tailscale ของเครื่อง
+- โหนดใช้ท่อในหน่วยความจำและทำ handshake รับส่งข้อความเข้ารหัสด้วยโปรโตคอลเดียวกับ daemon
+- ผู้ใช้ที่เข้าถึง URL ของ Lab ผ่าน loopback หรือ Tailscale ควบคุม Simulation ได้
 - ผลทดสอบวงใหญ่และข้อจำกัดที่ทราบอยู่ใน `docs/web-sandbox-plan.md` และ `docs/test-report.md`
+
+## Real network
+
+เปิด daemon จาก config ที่มี `[network]` และ `[api]` แล้วเปิด Lab ด้วย `--network-node <node-data-dir>`
+ใช้ `GET /api/info` ตรวจ `real_network` และส่ง `Authorization: Bearer <node-api-token>` จากไฟล์ `api-token`
+เฉพาะเมื่อเรียก endpoint ของโหมดนี้
+
+| Endpoint | ผล |
+|---|---|
+| `GET /api/network/status` | คืน `status.node`, `status.peers` และ `routes` ของ daemon |
+| `GET /api/network/explain?capability=math.add&target=pilot-c` | คืนการตัดสินใจและจำนวน hop |
+| `POST /api/network/invoke` | รับ `{"capability":"math.add","input":{"a":19,"b":23},"target":"pilot-c"}` และคืนผลกับ `executed_by` |
+
+ละ `target` เพื่อให้โปรโตคอลเลือกปลายทางเอง Lab ส่ง status code และ routing report จาก daemon กลับมา
+ไฟล์ผังและ trace ของ Lab เป็นข้อมูลใน Simulation

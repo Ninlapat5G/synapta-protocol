@@ -9,7 +9,7 @@
 //! that one lock stalled every runtime thread and the nodes missed their heartbeats.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +38,8 @@ pub struct Page {
 pub struct Recorder {
     queue: SyncSender<TraceEvent>,
     filed: Arc<Filed>,
+    dropped: Arc<AtomicU64>,
+    clears: AtomicU64,
 }
 
 /// What the filing thread maintains and readers read.
@@ -82,7 +84,12 @@ impl Recorder {
             .name("lab-recorder".into())
             .spawn(move || filer.run(incoming))
             .expect("spawn the recorder thread");
-        Arc::new(Self { queue, filed })
+        Arc::new(Self {
+            queue,
+            filed,
+            dropped: Arc::new(AtomicU64::new(0)),
+            clears: AtomicU64::new(0),
+        })
     }
 
     /// The sink to hand every node: queues the event and returns.
@@ -90,6 +97,7 @@ impl Recorder {
         let recorder = self.clone();
         Arc::new(move |event| {
             if let Err(TrySendError::Full(_)) = recorder.queue.try_send(event) {
+                recorder.dropped.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!("trace queue full, event dropped");
             }
         })
@@ -119,6 +127,19 @@ impl Recorder {
 
     pub fn clear(&self) {
         self.filed.state.lock().unwrap().events.clear();
+        self.clears.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The latest filed event, including events no longer in the buffer.
+    pub fn last_seq(&self) -> u64 {
+        self.filed.state.lock().unwrap().last
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+    pub fn clears(&self) -> u64 {
+        self.clears.load(Ordering::Relaxed)
     }
 }
 

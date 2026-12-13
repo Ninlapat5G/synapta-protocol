@@ -11,6 +11,7 @@ use std::time::Duration;
 use common::{id, Cluster, NodeSpec, WAIT};
 use serde_json::json;
 use synapta_core::config::ms;
+use synapta_core::registry::PeerState;
 use synapta_core::trace::{Channel, TraceEvent, TraceKind, TraceSink};
 use synapta_core::transport::sim::SimNetwork;
 use synapta_core::{NodeConfig, StartOptions};
@@ -49,6 +50,100 @@ fn own_address(config: &mut NodeConfig) {
     config.timeouts.seed_retry_ms = 300;
 }
 
+async fn invoke_both(a: &synapta_core::NodeHandle, b: &synapta_core::NodeHandle) {
+    let (from_a, from_b) = tokio::join!(
+        a.invoke("math.add", json!({"a": 19, "b": 23}), Some(b.node_id())),
+        b.invoke("math.add", json!({"a": 40, "b": 2}), Some(a.node_id())),
+    );
+    assert_eq!(from_a.unwrap().value.output["sum"], 42);
+    assert_eq!(from_b.unwrap().value.output["sum"], 42);
+}
+
+#[tokio::test]
+async fn simultaneous_sim_dials_keep_one_connection_through_heartbeat_and_reconnect() {
+    let network = SimNetwork::new();
+    for name in ["node-a", "node-b"] {
+        network.set_rings(&id(name), ["one"]);
+    }
+    let cluster = Cluster::start_custom(
+        vec![spec("node-a", &[]), spec("node-b", &[])],
+        |config| {
+            own_address(config);
+            config.discovery.shared_connection = true;
+        },
+        on(&network, None),
+    )
+    .await;
+    let (a, b) = (cluster.node("node-a"), cluster.node("node-b"));
+    // Both dial tasks are queued before the current-thread runtime polls either one.
+    a.connect_to(b.listen_addr());
+    b.connect_to(a.listen_addr());
+    cluster.wait_full_mesh().await;
+    tokio::time::timeout(WAIT, async {
+        while network.open_connections() != vec![(id("node-a"), id("node-b"))] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both sides must keep the same connection after simultaneous dials");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(network.open_connections(), [(id("node-a"), id("node-b"))]);
+    invoke_both(a, b).await;
+
+    network.set_rings(&id("node-a"), Vec::<String>::new());
+    assert!(a.wait_until(WAIT, |s| !s.is_ready("node-b")).await);
+    assert!(b.wait_until(WAIT, |s| !s.is_ready("node-a")).await);
+    for (node, peer) in [(a, "node-b"), (b, "node-a")] {
+        assert!(node
+            .status()
+            .peer(peer)
+            .unwrap()
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("heartbeat"));
+    }
+    network.set_rings(&id("node-a"), ["one"]);
+    cluster.wait_full_mesh().await;
+    invoke_both(a, b).await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_connections_carry_simultaneous_requests_over_tcp() {
+    let cluster = Cluster::start_with(vec![spec("node-a", &[]), spec("node-b", &[])], |config| {
+        config.discovery.shared_connection = true;
+    })
+    .await;
+    let (a, b) = (cluster.node("node-a"), cluster.node("node-b"));
+    // Dial from the larger ID only so it must retain this connection in both directions.
+    b.connect_to(a.listen_addr());
+    cluster.wait_full_mesh().await;
+    invoke_both(a, b).await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_peer_without_shared_mode_keeps_two_request_connections() {
+    let network = SimNetwork::new();
+    for name in ["node-a", "node-b"] {
+        network.set_rings(&id(name), ["one"]);
+    }
+    let cluster = Cluster::start_custom(
+        vec![spec("node-b", &[]), spec("node-a", &["node-b"])],
+        |config| {
+            own_address(config);
+            config.discovery.shared_connection = config.node.id.as_str() == "node-b";
+        },
+        on(&network, None),
+    )
+    .await;
+    cluster.wait_full_mesh().await;
+    assert_eq!(network.open_connection_count(), 2);
+    invoke_both(cluster.node("node-a"), cluster.node("node-b")).await;
+    cluster.shutdown().await;
+}
+
 #[tokio::test]
 async fn nodes_reach_each_other_only_through_a_shared_ring() {
     let network = SimNetwork::new();
@@ -72,10 +167,15 @@ async fn nodes_reach_each_other_only_through_a_shared_ring() {
         .wait_until(WAIT, |s| s.peer("node-c").is_some_and(|p| p.advert.is_some()))
         .await;
     assert!(knows_c, "{:?}", a.status().peers);
-    // ... but cannot connect to it.
+    // It keeps the advert for relay without attempting a direct connection.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(!a.status().is_ready("node-c"));
+    assert_eq!(a.status().peer("node-c").unwrap().state, PeerState::Discovered);
     assert!(!c.status().is_ready("node-a"));
+    let result = a
+        .invoke("math.add", json!({ "a": 2, "b": 3 }), Some(&id("node-c")))
+        .await
+        .unwrap();
+    assert_eq!(result.value.output, json!({ "sum": 5 }));
     cluster.shutdown().await;
 }
 

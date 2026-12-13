@@ -1,4 +1,24 @@
 /* Synapta Lab — one dark theme; the map is the centre of attention. */
+
+/* Noto Sans Thai from Google Fonts, available in the standalone Lab. */
+@font-face {
+  font-family: "Noto Sans Thai";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("noto-sans-thai-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Noto Sans Thai";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("noto-sans-thai-thai.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+}
+
 :root {
   --bg: #0d1117;
   --panel: #151b23;
@@ -18,7 +38,7 @@
   --p-ok: #3fb950;
   --p-err: #f85149;
   --radius: 8px;
-  font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans Thai", sans-serif;
+  font-family: "Noto Sans Thai", system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14px;
   color-scheme: dark;
 }
@@ -71,7 +91,7 @@ textarea { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font
 input[type=checkbox] { width: auto; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
-.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, "Noto Sans Thai", monospace; font-size: 12px; }
 .row { display: flex; flex-wrap: wrap; align-items: center; }
 .gap { gap: 6px; }
 
@@ -91,6 +111,48 @@ input[type=checkbox] { width: auto; }
 .tool.active { background: var(--accent); color: #001018; border-color: var(--accent); }
 .sep { width: 1px; height: 22px; background: var(--line); margin: 0 4px; }
 .stats { margin-left: auto; color: var(--muted); white-space: nowrap; font-size: 12px; }
+.network-switch { display: flex; gap: 4px; flex-shrink: 0; }
+.network-switch [aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.language-setting { display: inline-flex; align-items: center; flex-shrink: 0; gap: 6px; }
+.language-setting select { width: auto; min-height: 32px; }
+.language-setting span { color: var(--muted); font-size: 12px; }
+#simulation[hidden], #simulation-tools[hidden], #stats[hidden], #trace[hidden],
+.real-network [hidden], .real-network[hidden] { display: none; }
+
+.real-network {
+  min-height: 0;
+  overflow: auto;
+  padding: clamp(16px, 4vw, 36px);
+  width: min(100%, 1240px);
+  margin: 0 auto;
+}
+.real-heading h1 { font-size: clamp(24px, 4vw, 34px); margin: 0; }
+.real-network p { margin: 0; }
+.real-heading #real-caller { margin-top: 6px; }
+.real-heading { margin-bottom: 18px; }
+.real-panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px;
+  min-width: 0;
+}
+.real-panel h2 { margin: 0 0 14px; font-size: 17px; }
+.real-panel code { overflow-wrap: anywhere; }
+#real-connect { max-width: 420px; }
+#real-connect button { align-self: flex-start; }
+#real-error { margin: 12px 0; color: var(--text); border-left: 3px solid var(--err); padding-left: 10px; }
+.real-actions { margin-bottom: 12px; gap: 8px; }
+.real-grid { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+.real-peers { list-style: none; padding: 0; margin: 0; }
+.real-peer { padding: 12px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.real-peer:first-child { padding-top: 0; border-top: 0; }
+.real-peer .row { justify-content: space-between; gap: 8px; }
+.real-peer .endpoint { display: block; margin-top: 4px; color: var(--muted); }
+.real-peer .capabilities { margin-top: 6px; }
+.real-network button, .real-network input, .real-network select { min-height: 44px; }
+#real-result { overflow-x: auto; }
+#real-result:not(:empty) { margin-top: 12px; }
 
 /* Map + side panel */
 .layout {
@@ -112,6 +174,7 @@ input[type=checkbox] { width: auto; }
 #map.tool-cut .cable.hit:hover + .cable, #map.tool-cut .cable.hit:hover { stroke: var(--err); stroke-opacity: .6; }
 .cable-preview { stroke: var(--accent); stroke-dasharray: 4 4; stroke-width: 2; pointer-events: none; }
 .link { stroke: var(--accent); stroke-opacity: .18; stroke-width: 1; }
+.link.duplex { stroke-opacity: .65; stroke-width: 2; }
 
 .node { cursor: pointer; }
 .node .body { fill: var(--panel-2); stroke: var(--muted); stroke-width: 2; }
@@ -182,6 +245,9 @@ legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
 .result.ok { border-color: var(--ok); }
 .result.bad { border-color: var(--err); }
 .result pre { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+#duplex-call button { min-height: 44px; }
+#duplex-help, #connection-mode, #connection-count { margin: 4px 0 8px; overflow-wrap: anywhere; }
+.call-direction { display: block; margin-bottom: 4px; overflow-wrap: anywhere; }
 
 .table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .table th, .table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -232,7 +298,10 @@ dialog::backdrop { background: rgba(0, 0, 0, .55); }
   .tab { overflow: visible; }
   .legend { display: none; }
   .bar { flex-wrap: wrap; padding: 8px 16px; }
-  .stats { margin-left: 0; width: 100%; }
+  .stats { margin-left: 0; width: 100%; white-space: normal; }
+  .network-switch button, .language-setting select { min-height: 44px; }
+  .real-grid { grid-template-columns: minmax(0, 1fr); }
   .trace-log { height: 240px; }
   .replay input[type=range] { width: 120px; }
 }
+#design-error { position: absolute; z-index: 5; inset: 0 0 auto; background: #792f36; color: white; padding: .5rem 1rem; }

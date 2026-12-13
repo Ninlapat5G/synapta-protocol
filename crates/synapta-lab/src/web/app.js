@@ -4,6 +4,8 @@
 //   · polling + start-up
 "use strict";
 
+const real = { active: false, available: false, connected: false, token: "", refreshing: false, snapshot: null, error: "" };
+
 // ---------------------------------------------------------------- state
 
 const S = {
@@ -15,6 +17,8 @@ const S = {
   tool: "select",       // select | cable | cut
   view: { x: 0, y: 0, k: 1 },
   showLinks: false,
+  sharedConnection: false,
+  openConnections: null,
   // trace
   events: [],           // every Sent / link event received, oldest first (capped)
   lastSeq: 0,
@@ -46,6 +50,16 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+function tx(key, values) {
+  return esc(t(key, values));
+}
+
+function errorText(error) {
+  const code = error?.code;
+  if (code && t(code) !== code) return t(code);
+  return t(error?.message || error || "error");
+}
+
 function toast(message, bad = false) {
   const t = $("#toast");
   t.textContent = message;
@@ -56,20 +70,22 @@ function toast(message, bad = false) {
 
 /** A button that needs a second click within 3 s (instead of a browser confirm box). */
 function confirmClick(button, action) {
+  let timeout;
   button.addEventListener("click", () => {
+    clearTimeout(timeout);
     if (button.dataset.armed) {
       delete button.dataset.armed;
-      button.textContent = button.dataset.label;
+      button.firstChild.nodeValue = button.dataset.label;
       action();
       return;
     }
     button.dataset.label = button.textContent;
     button.dataset.armed = "1";
-    button.textContent = "Sure?";
-    setTimeout(() => {
+    button.firstChild.nodeValue = t("Sure?");
+    timeout = setTimeout(() => {
       if (button.dataset.armed) {
         delete button.dataset.armed;
-        button.textContent = button.dataset.label;
+        button.firstChild.nodeValue = button.dataset.label;
       }
     }, 3000);
   });
@@ -77,8 +93,9 @@ function confirmClick(button, action) {
 
 // ---------------------------------------------------------------- server calls
 
-async function api(method, path, body) {
+async function api(method, path, body, token) {
   const options = { method, headers: {} };
+  if (token) options.headers.Authorization = `Bearer ${token}`;
   if (method !== "GET") {
     // The lab only accepts changes sent as JSON (see http.rs).
     options.headers["Content-Type"] = "application/json";
@@ -90,19 +107,23 @@ async function api(method, path, body) {
   try { data = JSON.parse(text); } catch { data = text; }
   if (!response.ok) {
     const error = data && data.error;
-    throw new Error((error && (error.message || error)) || response.statusText);
+    const failure = new Error((error && (error.message || error)) || response.statusText);
+    failure.status = response.status;
+    failure.data = data;
+    throw failure;
   }
   return data;
 }
 
 async function act(promise, done) {
+  const language = labLanguage;
   try {
     const result = await promise;
-    if (done) toast(done);
+    if (done && language === labLanguage) toast(done);
     await refreshNodes();
     return result;
   } catch (e) {
-    toast(e.message, true);
+    toast(errorText(e.data?.error || e), true);
     return undefined;
   }
 }
@@ -246,7 +267,7 @@ function draw() {
       drawn.rings.set(ring, g);
     }
     const members = ringMembers(ring).length;
-    g.lastChild.textContent = `${members} node${members === 1 ? "" : "s"}`;
+    g.lastChild.textContent = t(members === 1 ? "{count} node" : "{count} nodes", { count: members });
   }
   removeMissing(drawn.rings, new Set(rings));
 
@@ -289,18 +310,21 @@ function draw() {
   removeMissing(drawn.cables, cableKeys);
 
   // Live links (READY), only when asked for: a big ring has thousands.
-  const linkKeys = new Set();
+  const linkDirections = new Map();
   if (S.showLinks) {
     for (const n of S.nodes.values()) {
       for (const peer of n.links) {
         if (!S.nodes.has(peer)) continue;
         const key = [n.setup.id, peer].sort().join("|");
-        linkKeys.add(key);
-        if (!drawn.links.has(key)) drawn.links.set(key, el("line", { class: "link" }, layers.links));
+        linkDirections.set(key, (linkDirections.get(key) || 0) + 1);
       }
     }
   }
-  removeMissing(drawn.links, linkKeys);
+  for (const [key, directions] of linkDirections) {
+    if (!drawn.links.has(key)) drawn.links.set(key, el("line", { class: "link" }, layers.links));
+    drawn.links.get(key).classList.toggle("duplex", S.sharedConnection && directions === 2);
+  }
+  removeMissing(drawn.links, linkDirections);
 
   placeAll();
   $("#empty").hidden = S.nodes.size > 0 || rings.length > 0;
@@ -373,13 +397,16 @@ function setTool(tool) {
   hint();
 }
 
-function hint(text) {
+function hint() {
   const defaults = {
     select: "",
     cable: "Cable: click a node, then the ring to plug it into.",
     cut: "Cut: click a cable to unplug that node from the ring.",
   };
-  $("#map-hint").textContent = text ?? defaults[S.tool];
+  const pending = S.tool === "cable" && cableFrom;
+  $("#map-hint").textContent = pending
+    ? (pending.node ? t("Now click the ring to plug {node} into.", pending) : t("Now click the node to plug into {ring}.", pending))
+    : t(defaults[S.tool]);
 }
 
 svg.addEventListener("pointerdown", e => {
@@ -399,7 +426,7 @@ svg.addEventListener("pointerdown", e => {
   if (S.tool === "cut" && cableEl) {
     const [id, ring] = cableEl.dataset.cable.split("|");
     const n = S.nodes.get(id);
-    act(api("PUT", `/api/nodes/${id}/rings`, n.setup.rings.filter(r => r !== ring)), `${id} unplugged from ${ring}`);
+    act(api("PUT", `/api/nodes/${id}/rings`, n.setup.rings.filter(r => r !== ring)), t("{node} unplugged from {ring}", { node: id, ring }));
     return;
   }
   if (S.tool === "cable" && (nodeEl || ringEl)) {
@@ -474,7 +501,7 @@ svg.addEventListener("wheel", e => {
 function cablePick(picked, e) {
   if (!cableFrom) {
     cableFrom = picked;
-    hint(picked.node ? `Now click the ring to plug ${picked.node} into.` : `Now click the node to plug into ${picked.ring}.`);
+    hint();
     svg.dispatchEvent(new PointerEvent("pointermove", { clientX: e.clientX, clientY: e.clientY }));
     return;
   }
@@ -483,18 +510,19 @@ function cablePick(picked, e) {
   $("#cable-preview").setAttribute("visibility", "hidden");
   hint();
   if (!node || !ring) {
-    toast("A cable goes from a node to a ring.", true);
+    toast(t("A cable goes from a node to a ring."), true);
     return;
   }
   const n = S.nodes.get(node);
   if (n.setup.rings.includes(ring)) {
-    toast(`${node} is already in ${ring}`);
+    toast(t("{node} is already in {ring}", { node, ring }));
     return;
   }
-  act(api("PUT", `/api/nodes/${node}/rings`, [...n.setup.rings, ring]), `${node} plugged into ${ring}`);
+  act(api("PUT", `/api/nodes/${node}/rings`, [...n.setup.rings, ring]), t("{node} plugged into {ring}", { node, ring }));
 }
 
 document.addEventListener("keydown", e => {
+  if (real.active) return;
   if (e.key === "Escape") setTool("select");
 });
 $$(".tool").forEach(b => b.addEventListener("click", () => setTool(b.dataset.tool)));
@@ -528,7 +556,7 @@ $("#add-node").addEventListener("click", async () => {
   const id = freeId("node-", new Set(S.nodes.keys()));
   S.pos.set(id, freeSpot());
   const caps = ["math.add", "system.echo"].map(name => ({ name, allow: ["*"] }));
-  const done = await act(api("POST", "/api/nodes", { id, capabilities: caps }), `${id} added — plug it into a ring with Cable`);
+  const done = await act(api("POST", "/api/nodes", { id, capabilities: caps }), t("{node} added — plug it into a ring with Cable", { node: id }));
   if (done) {
     select(id);
     saveLayout();
@@ -541,7 +569,7 @@ $("#add-ring").addEventListener("click", () => {
   draw();
   saveLayout();
   setTool("cable");
-  toast(`${ring} added — now plug nodes into it`);
+  toast(t("{ring} added — now plug nodes into it", { ring }));
 });
 
 $("#add-many").addEventListener("click", () => $("#many-dialog").showModal());
@@ -559,9 +587,12 @@ $("#many-dialog").addEventListener("close", async () => {
     taken.add(id);
     setups.push({ id, rings, capabilities });
   }
-  toast(`Adding ${count} nodes…`);
+  toast(t("Adding {count} nodes…", { count }));
   const result = await act(api("POST", "/api/nodes", setups));
-  if (result) toast(result.failed.length ? `${result.failed.length} failed: ${result.failed[0].error}` : `${count} nodes added`, result.failed.length > 0);
+  if (result) {
+    const failed = result.failed.length;
+    toast(failed ? t("{count} failed: {error}", { count: failed, error: errorText(result.failed[0].error) }) : t("{count} nodes added", { count }), failed > 0);
+  }
 });
 
 function splitList(text) {
@@ -687,8 +718,8 @@ async function pollTrace() {
 }
 
 function describe(e) {
-  if (e.kind === "link_up") return ["link up", ""];
-  if (e.kind === "link_down") return ["link down", e.reason || ""];
+  if (e.kind === "link_up") return [t("link up"), ""];
+  if (e.kind === "link_down") return [t("link down"), e.reason || ""];
   const f = e.frame;
   const name = f.frame === "request" || f.frame === "notify" || f.frame === "event" ? f.method : `${f.frame}${e.method ? " · " + e.method : ""}`;
   const status = f.ok === false ? " ✗" : f.ok === true ? " ✓" : "";
@@ -798,7 +829,14 @@ $("#trace-clear").addEventListener("click", async () => {
 $("#trace-toggle").addEventListener("click", () => {
   const collapsed = $("#trace").classList.toggle("collapsed");
   $("#trace-toggle").textContent = collapsed ? "▴" : "▾";
+  renderTraceToggle();
 });
+
+function renderTraceToggle() {
+  const expanded = !$("#trace").classList.contains("collapsed");
+  $("#trace-toggle").setAttribute("aria-expanded", String(expanded));
+  $("#trace-toggle").setAttribute("aria-label", t(expanded ? "Collapse log" : "Expand log"));
+}
 $("#trace-table tbody").addEventListener("click", e => {
   const row = e.target.closest("tr");
   if (!row) return;
@@ -831,6 +869,7 @@ function select(id) {
   if (id) {
     showTab("node");
     $("#call-from").value = id;
+    renderDuplexCall();
     refreshRoutes();
   }
 }
@@ -845,7 +884,7 @@ function renderNode(fillForm) {
   const s = n.setup;
   $("#node-title").textContent = s.id;
   const state = $("#node-state");
-  state.textContent = n.running ? "running" : "off";
+  state.textContent = t(n.running ? "running" : "off");
   state.className = `pill ${n.running ? "on" : "off"}`;
   $("#power-on").disabled = n.running;
   $("#power-off").disabled = !n.running;
@@ -853,11 +892,11 @@ function renderNode(fillForm) {
   const r = n.resources;
   const facts = [
     ["address", n.address || "—"],
-    ["rings", s.rings.join(", ") || "none — use Cable"],
-    ["links", n.links.length ? `${n.links.length}: ${n.links.join(", ")}` : "none"],
-    ["jobs", r ? `${r.active_jobs} running / ${r.max_concurrent_jobs} max · ${n.jobs_run} run` : "—"],
+    ["rings", s.rings.join(", ") || t("none — use Cable")],
+    ["links", n.links.length ? `${n.links.length}: ${n.links.join(", ")}` : t("none")],
+    ["jobs", r ? t("{active} running / {max} max · {total} run", { active: r.active_jobs, max: r.max_concurrent_jobs, total: n.jobs_run }) : "—"],
   ];
-  $("#node-facts").innerHTML = facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+  $("#node-facts").innerHTML = facts.map(([k, v]) => `<dt>${tx(k)}</dt><dd>${esc(v)}</dd>`).join("");
   if (!fillForm) return;
 
   const f = $("#node-form");
@@ -870,10 +909,10 @@ function renderNode(fillForm) {
   f.availability.value = s.availability;
   const offered = new Map(s.capabilities.map(c => [c.name, c.allow.join(", ")]));
   $("#cap-list").innerHTML = S.catalog.map(c => `
-    <label class="cap-row" title="${esc(c.description)}">
+    <label class="cap-row" title="${tx(c.description)}">
       <input type="checkbox" data-cap="${esc(c.name)}" ${offered.has(c.name) ? "checked" : ""}>
       <span>${esc(c.name)}</span>
-      <input type="text" data-allow="${esc(c.name)}" value="${esc(offered.get(c.name) ?? "*")}" aria-label="who may call ${esc(c.name)}">
+      <input type="text" data-allow="${esc(c.name)}" value="${esc(offered.get(c.name) ?? "*")}" aria-label="${tx("who may call {capability}", { capability: c.name })}">
     </label>`).join("");
 }
 
@@ -897,15 +936,15 @@ $("#node-form").addEventListener("submit", e => {
     memory_mb: +f.memory_mb.value,
     availability: f.availability.value,
   };
-  act(api("PUT", `/api/nodes/${n.setup.id}`, setup), `${n.setup.id} updated`).then(() => renderNode(true));
+  act(api("PUT", `/api/nodes/${n.setup.id}`, setup), t("{node} updated", { node: n.setup.id })).then(() => renderNode(true));
 });
 
-$("#power-on").addEventListener("click", () => act(api("POST", `/api/nodes/${S.selected}/power`, { on: true }), "powered on"));
-$("#power-off").addEventListener("click", () => act(api("POST", `/api/nodes/${S.selected}/power`, { off: "graceful" }), "shut down"));
-$("#power-crash").addEventListener("click", () => act(api("POST", `/api/nodes/${S.selected}/power`, { off: "crash" }), "crashed — peers notice by heartbeat"));
+$("#power-on").addEventListener("click", () => act(api("POST", `/api/nodes/${S.selected}/power`, { on: true }), t("powered on")));
+$("#power-off").addEventListener("click", () => act(api("POST", `/api/nodes/${S.selected}/power`, { off: "graceful" }), t("shut down")));
+$("#power-crash").addEventListener("click", () => act(api("POST", `/api/nodes/${S.selected}/power`, { off: "crash" }), t("crashed — peers notice by heartbeat")));
 confirmClick($("#node-delete"), async () => {
   const id = S.selected;
-  await act(api("DELETE", `/api/nodes/${id}`), `${id} removed`);
+  await act(api("DELETE", `/api/nodes/${id}`), t("{node} removed", { node: id }));
   S.pos.delete(id);
   select(null);
   saveLayout();
@@ -915,18 +954,18 @@ async function refreshRoutes() {
   const n = S.selected && S.nodes.get(S.selected);
   const table = $("#routes");
   if (!n || !n.running) {
-    table.innerHTML = `<tr><td class="muted">${n ? "powered off" : ""}</td></tr>`;
+    table.innerHTML = `<tr><td class="muted">${n ? tx("powered off") : ""}</td></tr>`;
     return;
   }
   try {
     const routes = await api("GET", `/api/nodes/${n.setup.id}/routes`);
     const rows = Object.entries(routes).sort((a, b) => a[1].hops - b[1].hops || naturally(a[0], b[0]));
     table.innerHTML = rows.length
-      ? "<tr><th>to</th><th>next hop</th><th>hops</th></tr>" + rows.map(([to, r]) =>
-        `<tr><td>${esc(to)}</td><td>${r.hops === 1 ? '<span class="muted">direct</span>' : esc(r.next_hop)}</td><td>${r.hops}</td></tr>`).join("")
-      : '<tr><td class="muted">no routes yet</td></tr>';
+      ? `<tr><th>${tx("to")}</th><th>${tx("next hop")}</th><th>${tx("hops")}</th></tr>` + rows.map(([to, r]) =>
+        `<tr><td>${esc(to)}</td><td>${r.hops === 1 ? tx("direct") : esc(r.next_hop)}</td><td>${r.hops}</td></tr>`).join("")
+      : `<tr><td class="muted">${tx("no routes yet")}</td></tr>`;
   } catch (e) {
-    table.innerHTML = `<tr><td class="muted">${esc(e.message)}</td></tr>`;
+    table.innerHTML = `<tr><td class="muted">${esc(errorText(e.data?.error || e))}</td></tr>`;
   }
 }
 
@@ -944,36 +983,109 @@ $("#call-capability").addEventListener("change", e => {
   $("#call-input").value = JSON.stringify(SAMPLE_INPUT[e.target.value] ?? {}, null, 1);
 });
 
+function duplexReady(from, target) {
+  const a = S.nodes.get(from), b = S.nodes.get(target);
+  return S.sharedConnection && from !== target && a?.running && b?.running
+    && a.links.includes(target) && b.links.includes(from);
+}
+
+let callPending = false;
+let callView = 0;
+
+function renderDuplexCall() {
+  const from = $("#call-from").value, target = $("#call-target").value;
+  const ready = duplexReady(from, target);
+  $("#duplex-call").hidden = !S.sharedConnection;
+  $("#invoke-duplex").disabled = !ready || callPending;
+  $("#duplex-help").textContent = ready
+    ? t("{from} ↔ {target} · ready in both directions", { from, target })
+    : t("Choose two directly linked nodes.");
+}
+
+for (const id of ["#call-from", "#call-target"]) $(id).addEventListener("change", renderDuplexCall);
+
 $("#call-form").addEventListener("submit", async e => {
   e.preventDefault();
+  if (callPending) return;
   const action = e.submitter ? e.submitter.dataset.action : "invoke";
   const from = $("#call-from").value, capability = $("#call-capability").value, target = $("#call-target").value || null;
-  if (!from) return toast("Pick the node that makes the call.", true);
+  if (!from) return toast(t("Pick the node that makes the call."), true);
+  if (action === "duplex" && !duplexReady(from, target)) return;
   let input;
-  try { input = JSON.parse($("#call-input").value || "{}"); } catch { return toast("Input is not valid JSON.", true); }
+  try { input = JSON.parse($("#call-input").value || "{}"); } catch { return toast(t("Input is not valid JSON."), true); }
   const out = $("#call-result");
-  out.innerHTML = '<p class="muted">…</p>';
+  const view = ++callView;
+  const show = render => {
+    if (view === callView) showResult(out, render);
+  };
+  if (action === "duplex") {
+    callPending = true;
+    const buttons = $$("button[type=submit]", e.currentTarget);
+    buttons.forEach(button => { button.disabled = true; });
+    const directions = [
+      { source: from, destination: target, render: () => tx("Sending call…") },
+      { source: target, destination: from, render: () => tx("Sending call…") },
+    ];
+    const render = () => directions.map(({ source, destination, render }) =>
+      `<section><b class="call-direction">${esc(source)} → ${esc(destination)}</b>${render()}</section>`).join("");
+    show(render);
+    try {
+      await Promise.all(directions.map(async direction => {
+        const { source, destination } = direction;
+        try {
+          const reply = await api("POST", `/api/nodes/${source}/invoke`, { capability, input, target: destination });
+          direction.render = () => invokeResult(reply);
+        } catch (err) {
+          direction.render = () => resultBox(esc(errorText(err.data?.error || err)), false);
+        }
+        show(render);
+      }));
+    } finally {
+      callPending = false;
+      buttons.forEach(button => { button.disabled = false; });
+      renderDuplexCall();
+    }
+    return;
+  }
+  show(() => tx(action === "explain" ? "Checking route…" : "Sending call…"));
   try {
     if (action === "explain") {
       const q = `capability=${encodeURIComponent(capability)}${target ? `&target=${target}` : ""}`;
       const decision = await api("GET", `/api/nodes/${from}/explain?${q}`);
-      out.innerHTML = resultBox(decision.selected ? `would run on <b>${esc(decision.selected)}</b>` : "no node can take it now", !!decision.selected, null, decision);
+      show(() => explainResult(decision));
       return;
     }
     const reply = await api("POST", `/api/nodes/${from}/${action === "submit" ? "jobs" : "invoke"}`, { capability, input, target });
-    if (reply.ok) {
-      const v = reply.ok;
-      const title = action === "submit" ? `job <b>${esc(v.job_id)}</b> started on <b>${esc(v.executed_by)}</b>` : `ran on <b>${esc(v.executed_by)}</b>`;
-      out.innerHTML = resultBox(title, true, action === "submit" ? null : v.output, v.routing);
-      if (action === "submit") addJob(from, v.executed_by, v.job_id, capability);
-    } else {
-      const f = reply.failed;
-      out.innerHTML = resultBox(`failed: ${esc(f.error.code)} — ${esc(f.error.message)}`, false, null, f.routing);
-    }
+    show(() => invokeResult(reply, action === "submit"));
+    if (reply.ok && action === "submit") addJob(from, reply.ok.executed_by, reply.ok.job_id, capability);
   } catch (err) {
-    out.innerHTML = resultBox(esc(err.message), false);
+    show(() => resultBox(esc(errorText(err.data?.error || err)), false));
   }
 });
+
+function invokeResult(reply, job = false) {
+  if (reply.ok) {
+    const v = reply.ok;
+    const title = job ? "Job {job} started on {node}" : "Ran on {node}";
+    return resultBox(tx(title, { job: v.job_id, node: v.executed_by }), true, job ? null : v.output, v.routing);
+  }
+  const f = reply.failed;
+  return resultBox(tx("Failed: {error}", { error: errorText(f.error) }), false, null, f.routing);
+}
+
+const resultViews = new Map();
+
+function showResult(element, render) {
+  resultViews.set(element, render);
+  element.innerHTML = render();
+}
+
+function explainResult(decision) {
+  const title = decision.selected
+    ? tx("Would run on {node}", { node: decision.selected })
+    : esc(errorText(decision.error || "No eligible node"));
+  return resultBox(title, !!decision.selected, null, decision);
+}
 
 function resultBox(title, ok, output, routing) {
   let html = `<div class="result ${ok ? "ok" : "bad"}"><div>${title}</div>`;
@@ -984,11 +1096,11 @@ function resultBox(title, ok, output, routing) {
 
 function routingTable(d) {
   if (!d.candidates || !d.candidates.length) {
-    return `<p class="muted small">no candidates (${d.nodes_without_capability} known nodes lack ${esc(d.capability)})</p>`;
+    return `<p class="muted small">${tx("No candidates ({count} known nodes lack {capability})", { count: d.nodes_without_capability, capability: d.capability })}</p>`;
   }
   const rows = [...d.candidates].sort((a, b) => (a.rank ?? 1e9) - (b.rank ?? 1e9));
-  return `<p class="muted small">policy: ${esc(d.policy)} · lower load first, then fewer hops</p>
-    <table class="table"><tr><th>#</th><th>node</th><th>load‰</th><th>hops</th><th>via</th><th>why not</th></tr>`
+  return `<p class="muted small">${tx("Policy: {policy} · lower load first, then fewer hops", { policy: d.policy })}</p>
+    <table class="table"><tr><th>#</th>${["node", "load‰", "hops", "via", "why not"].map(label => `<th>${tx(label)}</th>`).join("")}</tr>`
     + rows.map(c => `<tr class="${c.node_id === d.selected ? "picked" : c.eligible ? "" : "no"}">
       <td>${c.rank ?? ""}</td><td>${esc(c.node_id)}</td><td>${c.load_permille}</td><td>${c.hops}</td>
       <td>${esc(c.via || "")}</td><td class="wrap">${esc(c.rejection ? rejectionText(c.rejection) : "")}</td></tr>`).join("")
@@ -996,7 +1108,8 @@ function routingTable(d) {
 }
 
 function rejectionText(r) {
-  return typeof r === "string" ? r : Object.entries(r).map(([k, v]) => (typeof v === "object" ? k : `${k}: ${v}`)).join(", ");
+  return typeof r === "string" ? t(r) : Object.entries(r).map(([k, v]) =>
+    typeof v === "object" ? t(k) : `${t(k)}: ${typeof v === "string" ? t(v) : v}`).join(", ");
 }
 
 function addJob(from, executor, jobId, capability) {
@@ -1024,9 +1137,9 @@ function renderJobs() {
   if (!S.jobs.length) return;
   box.innerHTML = S.jobs.map((j, i) => {
     const info = j.info || {};
-    const state = j.error ? `⚠ ${j.error}` : info.state ? `${info.state} ${info.percent ?? 0}% ${info.message || ""}` : "…";
-    const cancel = info.state === "running" ? `<button data-cancel="${i}" class="small">Cancel</button>` : "";
-    return `<div class="job"><div><b>${esc(j.capability)}</b> on ${esc(j.executor)} <span class="muted">from ${esc(j.from)}</span>
+    const state = j.error ? `⚠ ${errorText(j.error)}` : info.state ? `${t(info.state)} ${info.percent ?? 0}% ${info.message || ""}` : "…";
+    const cancel = info.state === "running" ? `<button data-cancel="${i}" class="small">${tx("Cancel")}</button>` : "";
+    return `<div class="job"><div><b>${tx("{capability} on {executor}", j)}</b> <span class="muted">${tx("from {node}", { node: j.from })}</span>
       <div class="muted">${esc(state)}</div><div class="bar-mini"><i style="width:${info.percent ?? 0}%"></i></div></div>${cancel}</div>`;
   }).join("");
 }
@@ -1035,7 +1148,7 @@ $("#jobs").addEventListener("click", e => {
   const b = e.target.closest("[data-cancel]");
   if (!b) return;
   const j = S.jobs[+b.dataset.cancel];
-  act(api("POST", `/api/nodes/${j.from}/jobs/${j.executor}/${j.jobId}/cancel`), "cancel sent");
+  act(api("POST", `/api/nodes/${j.from}/jobs/${j.executor}/${j.jobId}/cancel`), t("cancel sent"));
 });
 
 // ---------------------------------------------------------------- side panel: scenarios + network
@@ -1052,9 +1165,10 @@ $$(".scenario").forEach(form => form.addEventListener("submit", async e => {
   button.disabled = true;
   const report = $("#scenario-report");
   report.hidden = false;
-  report.textContent = `running ${name}…`;
+  showResult(report, () => tx("Running {scenario}…", { scenario: e.target.querySelector("h3").textContent }));
   try {
     const result = await api("POST", `/api/scenarios/${name}`, params);
+    resultViews.delete(report);
     report.textContent = JSON.stringify(result, null, 1);
     if (name === "rings") {
       clearTrace();
@@ -1064,7 +1178,7 @@ $$(".scenario").forEach(form => form.addEventListener("submit", async e => {
       arrangeAll();
     }
   } catch (err) {
-    report.textContent = `failed: ${err.message}`;
+    showResult(report, () => tx("Failed: {error}", { error: errorText(err.data?.error || err) }));
   } finally {
     button.disabled = false;
     refreshNodes();
@@ -1087,9 +1201,9 @@ $("#load").addEventListener("change", async e => {
   e.target.value = "";
   if (!file) return;
   let topology;
-  try { topology = JSON.parse(await file.text()); } catch { return toast("That file is not JSON.", true); }
-  toast(`Loading ${topology.nodes ? topology.nodes.length : 0} nodes…`);
-  const done = await act(api("PUT", "/api/topology", topology), "topology loaded");
+  try { topology = JSON.parse(await file.text()); } catch { return toast(t("That file is not JSON."), true); }
+  toast(t("Loading {count} nodes…", { count: topology.nodes ? topology.nodes.length : 0 }));
+  const done = await act(api("PUT", "/api/topology", topology), t("topology loaded"));
   if (done) {
     clearTrace();
     applyLayout(topology.layout);
@@ -1100,7 +1214,7 @@ $("#load").addEventListener("change", async e => {
 });
 
 confirmClick($("#reset"), async () => {
-  await act(api("POST", "/api/reset"), "all nodes removed");
+  await act(api("POST", "/api/reset"), t("all nodes removed"));
   S.pos.clear();
   S.ringPos.clear();
   clearTrace();
@@ -1118,10 +1232,19 @@ function renderRings() {
   const rows = allRings().map(r => {
     const ids = ringMembers(r);
     const on = ids.filter(id => S.nodes.get(id).running).length;
-    const remove = ids.length ? "" : `<button class="small" data-remove-ring="${esc(r)}">remove</button>`;
-    return `<tr><td>${esc(r)}</td><td>${ids.length} nodes</td><td>${on} running</td><td>${remove}</td></tr>`;
+    const remove = ids.length ? "" : `<button class="small" data-remove-ring="${esc(r)}">${tx("remove")}</button>`;
+    return `<tr><td>${esc(r)}</td><td>${tx(ids.length === 1 ? "{count} node" : "{count} nodes", { count: ids.length })}</td><td>${tx("{count} running", { count: on })}</td><td>${remove}</td></tr>`;
   });
-  $("#ring-table").innerHTML = rows.join("") || '<tr><td class="muted">no rings</td></tr>';
+  $("#ring-table").innerHTML = rows.join("") || `<tr><td class="muted">${tx("no rings")}</td></tr>`;
+}
+
+function renderConnections() {
+  $("#connection-mode").textContent = t(S.sharedConnection
+    ? "Full duplex · one connection per pair"
+    : "Separate connections · one per direction");
+  const directions = [...S.nodes.values()].reduce((total, node) => total + node.links.length, 0);
+  $("#connection-count").textContent = S.openConnections === null ? ""
+    : t("{connections} open connections · {directions} ready request directions", { connections: S.openConnections, directions });
 }
 
 $("#ring-table").addEventListener("click", e => {
@@ -1138,15 +1261,16 @@ function renderPickers() {
   const ids = [...S.nodes.keys()].sort(naturally);
   const running = ids.filter(id => S.nodes.get(id).running);
   fillSelect($("#call-from"), running.map(id => [id, id]));
-  fillSelect($("#call-target"), [["", "best node (routing decides)"], ...ids.map(id => [id, id])]);
-  fillSelect($("#trace-node"), [["", "all"], ...ids.map(id => [id, id])]);
+  fillSelect($("#call-target"), [["", t("best node (routing decides)")], ...ids.map(id => [id, id])]);
+  renderDuplexCall();
+  fillSelect($("#trace-node"), [["", t("all")], ...ids.map(id => [id, id])]);
   $$(".node-select").forEach(s => fillSelect(s, running.map(id => [id, id])));
   const bridges = ids.filter(id => S.nodes.get(id).setup.rings.length >= 2);
-  $$(".bridge-select").forEach(s => fillSelect(s, [["", "first bridge found"], ...bridges.map(id => [id, id])]));
+  $$(".bridge-select").forEach(s => fillSelect(s, [["", t("first bridge found")], ...bridges.map(id => [id, id])]));
 }
 
 function fillSelect(select, options) {
-  const key = options.map(o => o[0]).join("\n");
+  const key = JSON.stringify(options);
   if (select.dataset.key === key) return;
   const keep = select.value;
   select.innerHTML = options.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
@@ -1154,22 +1278,225 @@ function fillSelect(select, options) {
   if (options.some(o => o[0] === keep)) select.value = keep;
 }
 
+// ---------------------------------------------------------------- real network
+
+$$("[data-network-mode]").forEach(button => button.addEventListener("click", () => {
+  real.active = button.dataset.networkMode === "real";
+  $$("[data-network-mode]").forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+  ["#simulation", "#simulation-tools", "#stats", "#trace"].forEach(id => { $(id).hidden = real.active; });
+  $("#real-network").hidden = !real.active;
+  if (real.active) refreshReal();
+  else refreshNodes();
+}));
+
+function showRealSession() {
+  $("#real-setup").hidden = real.available;
+  $("#real-connect").hidden = !real.available || real.connected;
+  $("#real-session").hidden = !real.connected;
+  if (!real.connected) $("#real-caller").textContent = "";
+}
+
+function realError(message) {
+  real.error = message;
+  const alert = $("#real-error");
+  const text = message ? errorText(message) : "";
+  if (alert.textContent !== text) alert.textContent = text;
+  alert.hidden = !message;
+}
+
+async function refreshReal() {
+  if (!real.token || real.refreshing) return;
+  const token = real.token;
+  const connect = $("#real-connect button");
+  real.refreshing = true;
+  connect.disabled = true;
+  $("#real-refresh").disabled = true;
+  try {
+    const data = await api("GET", "/api/network/status", null, token);
+    if (token !== real.token) return;
+    real.connected = true;
+    real.snapshot = data;
+    renderRealNetwork(data.status, data.routes);
+    $("#real-token").value = "";
+    realError("");
+  } catch (error) {
+    if (token !== real.token) return;
+    real.connected = false;
+    real.snapshot = null;
+    if (error.status === 401 || error.status === 403) {
+      real.token = "";
+      realError("The node did not accept this token. Use the current api-token file.");
+    } else {
+      realError(error.data?.error || error);
+    }
+  } finally {
+    real.refreshing = false;
+    connect.disabled = false;
+    $("#real-refresh").disabled = false;
+    showRealSession();
+  }
+}
+
+function renderRealNetwork(status, routes) {
+  const local = status.node;
+  $("#real-caller").textContent = t("Connected as {node}", { node: local.node_id });
+  const peers = status.peers.map(peer => {
+    const route = Object.hasOwn(routes, peer.node_id) ? routes[peer.node_id] : null;
+    const path = route
+      ? (route.hops === 1 ? t("Direct · 1 hop") : t("{count} hops via {node}", { count: route.hops, node: route.next_hop }))
+      : t("Unreachable");
+    return { id: peer.node_id, advert: peer.advert, path, reachable: !!route };
+  });
+  const nodes = [{ id: local.node_id, advert: local, path: t("Local"), reachable: true }, ...peers];
+  $("#real-peers").innerHTML = nodes.map(({ id, advert, path, reachable }) => {
+    const endpoints = advert ? [advert.address, ...(advert.alternate_addresses || [])] : [];
+    const capabilities = advert?.capabilities.map(capability => capability.name).join(", ");
+    return `<li class="real-peer"><div class="row">
+      <strong>${esc(id)}</strong><span class="pill ${reachable ? "on" : "off"}">${esc(path)}</span></div>
+      ${endpoints.map(address => `<code class="endpoint">${esc(address)}</code>`).join("")}
+      ${capabilities ? `<p class="capabilities">${esc(capabilities)}</p>` : ""}
+    </li>`;
+  }).join("");
+  const capabilities = [...new Set(nodes.flatMap(node => node.advert?.capabilities.map(cap => cap.name) ?? []))].sort();
+  const select = $("#real-capability");
+  const previous = select.value;
+  const choices = capabilities.map(name => [name, name]);
+  if (previous && !capabilities.includes(previous)) choices.push([previous, t("{capability} (not advertised)", { capability: previous })]);
+  fillSelect(select, choices);
+  if (!previous && capabilities.includes("math.add")) select.value = "math.add";
+  if (previous !== select.value) fillRealInput();
+  const target = $("#real-target");
+  const targets = [["", t("Automatic")], ...nodes.map(node => [node.id, node.id])];
+  // Keep an explicit target through a route loss or advert expiry.
+  if (target.value && !nodes.some(node => node.id === target.value)) {
+    targets.push([target.value, t("{node} (not discovered)", { node: target.value })]);
+  }
+  fillSelect(target, targets);
+  if (!$("#real-call").dataset.busy) {
+    $("#real-explain").disabled = $("#real-invoke").disabled = !select.value;
+  }
+}
+
+function fillRealInput() {
+  $("#real-input").value = JSON.stringify(SAMPLE_INPUT[$("#real-capability").value] ?? {}, null, 1);
+}
+
+$("#real-connect").addEventListener("submit", async e => {
+  e.preventDefault();
+  real.token = $("#real-token").value.trim();
+  if (!real.token) return realError("Enter the node API token.");
+  realError("");
+  await refreshReal();
+  if (real.connected) $("#real-refresh").focus();
+});
+$("#real-refresh").addEventListener("click", refreshReal);
+$("#real-disconnect").addEventListener("click", () => {
+  real.token = "";
+  real.connected = false;
+  real.snapshot = null;
+  resultViews.delete($("#real-result"));
+  $("#real-result").replaceChildren();
+  showRealSession();
+  realError("");
+  $("#real-token").focus();
+});
+$("#real-capability").addEventListener("change", fillRealInput);
+$("#real-call").addEventListener("submit", async e => {
+  e.preventDefault();
+  if (!real.connected || e.target.dataset.busy) return;
+  const explain = e.submitter?.value === "explain";
+  const capability = $("#real-capability").value;
+  const target = $("#real-target").value || null;
+  const output = $("#real-result");
+  let input;
+  if (!explain) {
+    try { input = JSON.parse($("#real-input").value || "{}"); }
+    catch { showResult(output, () => tx("Enter valid JSON.")); $("#real-input").focus(); return; }
+  }
+  const token = real.token;
+  e.target.dataset.busy = "true";
+  $("#real-explain").disabled = $("#real-invoke").disabled = true;
+  showResult(output, () => tx(explain ? "Checking route…" : "Sending call…"));
+  try {
+    if (explain) {
+      const query = new URLSearchParams({ capability });
+      if (target) query.set("target", target);
+      const decision = await api("GET", `/api/network/explain?${query}`, null, token);
+      if (token !== real.token) return;
+      showResult(output, () => explainResult(decision));
+    } else {
+      const reply = await api("POST", "/api/network/invoke", { capability, input, target }, token);
+      if (token === real.token) {
+        showResult(output, () => resultBox(tx("Ran on {node}", { node: reply.executed_by }), true, reply.result, reply.routing));
+      }
+    }
+  } catch (error) {
+    if (token === real.token) showResult(output, () => resultBox(esc(errorText(error.data?.error || error)), false, null, error.data?.routing));
+  } finally {
+    delete e.target.dataset.busy;
+    $("#real-explain").disabled = $("#real-invoke").disabled = !$("#real-capability").value;
+  }
+});
+
+languagePicker.addEventListener("change", () => {
+  // A language change cancels pending confirmation without changing the topology.
+  $$("[data-armed]").forEach(button => { delete button.dataset.armed; });
+  clearTimeout(toast.timer);
+  $("#toast").classList.remove("show");
+  $("#toast").textContent = "";
+  setLabLanguage(languagePicker.value, true);
+  hint();
+  draw();
+  renderNode(false);
+  $$("[data-allow]").forEach(input => {
+    const capability = input.dataset.allow;
+    input.setAttribute("aria-label", t("who may call {capability}", { capability }));
+    const spec = S.catalog.find(item => item.name === capability);
+    if (spec) input.closest("label").title = t(spec.description);
+  });
+  renderPickers();
+  renderRings();
+  renderConnections();
+  renderTrace();
+  renderTraceToggle();
+  renderJobs();
+  for (const [element, render] of resultViews) element.innerHTML = render();
+  if (real.snapshot) renderRealNetwork(real.snapshot.status, real.snapshot.routes);
+  realError(real.error);
+  if (!real.active) {
+    refreshNodes();
+    refreshRoutes();
+  }
+});
+
 // ---------------------------------------------------------------- polling + start-up
 
 async function refreshNodes() {
   try {
+    const info = await api("GET", "/api/info");
+    const error = info.design_error;
+    $("#design-error").hidden = !error;
+    const failed = error && error.failed && error.failed[0];
+    $("#design-error").textContent = error
+      ? t("Topology file: {error}", { error: errorText(error.message || "could not apply") }) + (failed ? ` (${failed.id}: ${failed.error})` : "")
+      : "";
     const list = await api("GET", "/api/nodes");
+    S.sharedConnection = info.shared_connection;
+    S.openConnections = info.open_sim_connections ?? null;
     S.nodes = new Map(list.map(n => [n.setup.id, n]));
     if (S.selected && !S.nodes.has(S.selected)) S.selected = null;
     draw();
     renderNode(false);
     renderPickers();
     renderRings();
+    renderConnections();
     const running = list.filter(n => n.running).length;
     const busy = list.reduce((s, n) => s + ((n.resources && n.resources.active_jobs) || 0), 0);
-    $("#stats").textContent = `${list.length} nodes · ${running} running · ${allRings().length} rings · ${busy} jobs running · ${Math.round(S.eventsPerSecond)} msg/s`;
+    $("#stats").textContent = t("{nodes} nodes · {running} running · {rings} rings · {jobs} jobs running · {rate} msg/s", {
+      nodes: list.length, running, rings: allRings().length, jobs: busy, rate: Math.round(S.eventsPerSecond),
+    });
   } catch {
-    $("#stats").textContent = "lab not reachable — is synapta-lab still running?";
+    $("#stats").textContent = t("lab not reachable — is synapta-lab still running?");
   }
 }
 
@@ -1186,6 +1513,8 @@ async function start() {
   try {
     const info = await api("GET", "/api/info");
     S.catalog = info.catalog;
+    real.available = info.real_network;
+    showRealSession();
     $("#version").textContent = `v${info.version}`;
     $("#hide-ping").checked = !info.heartbeats;
     fillSelect($("#call-capability"), info.catalog.map(c => [c.name, c.name]));
@@ -1196,15 +1525,16 @@ async function start() {
     const topology = await api("GET", "/api/topology");
     applyLayout(topology.layout);
   } catch (e) {
-    toast(`Could not reach the lab: ${e.message}`, true);
+    toast(t("Could not reach the lab: {error}", { error: errorText(e.data?.error || e) }), true);
   }
   setTool("select");
   await refreshNodes();
   fitView();
-  every(1000, refreshNodes);
-  every(300, pollTrace);
-  every(1000, refreshJobs);
-  every(2000, refreshRoutes);
+  every(1000, () => !real.active && refreshNodes());
+  every(300, () => !real.active && pollTrace());
+  every(1000, () => !real.active && refreshJobs());
+  every(2000, () => !real.active && refreshRoutes());
+  every(3000, () => real.active && refreshReal());
 }
 
 start();
