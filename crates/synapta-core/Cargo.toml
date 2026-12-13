@@ -17,6 +17,8 @@ tracing.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 snow.workspace = true
+httparse.workspace = true
+sysinfo.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

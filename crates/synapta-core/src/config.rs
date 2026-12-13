@@ -214,21 +214,32 @@ impl Default for Limits {
     }
 }
 
-/// Resource figures advertised to peers. v0.0.1 does not read the host: cpu, memory and
-/// availability are MOCK values from this section (adverts carry `mocked: true`).
-/// `active_jobs` is always the real number of running jobs.
+/// Resource figures advertised to peers. With `source = "config"` (the default, for tests and
+/// the Lab) cpu and memory are the values below and adverts carry `mocked: true`; with
+/// `source = "host"` they are read from the machine (`node/host.rs`) and the values below are
+/// not used. `active_jobs` is always the real number of running jobs.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResourceConfig {
+    pub source: ResourceSource,
     pub cpu_percent: u8,
     pub memory_available_mb: u64,
     pub max_concurrent_jobs: u32,
     pub availability: Availability,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceSource {
+    #[default]
+    Config,
+    Host,
+}
+
 impl Default for ResourceConfig {
     fn default() -> Self {
         Self {
+            source: ResourceSource::Config,
             cpu_percent: 0,
             memory_available_mb: 0,
             max_concurrent_jobs: 4,
@@ -244,6 +255,21 @@ pub struct CapabilityConfig {
     /// Node ids allowed to call it; `"*"` = any trusted peer. The node itself is always allowed.
     #[serde(default = "allow_all")]
     pub allow: Vec<String>,
+    /// Hand the job to a program on this machine instead of a built-in executor.
+    pub forward: Option<ForwardConfig>,
+}
+
+/// `forward = { url = "http://127.0.0.1:7610/api/jobs/run", token_env = "...", description = "..." }`
+/// (`execution/forward.rs`). The URL must be loopback http: this node never carries a job on to
+/// another host by itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardConfig {
+    pub url: String,
+    /// Environment variable holding a bearer token for the program, read when the node starts.
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub description: String,
 }
 
 fn allow_all() -> Vec<String> {
@@ -348,6 +374,11 @@ impl NodeConfig {
             for who in &cap.allow {
                 if who != "*" && NodeId::new(who.clone()).is_err() {
                     errors.push(format!("capabilities.{}.allow: invalid node id {who:?}", cap.name));
+                }
+            }
+            if let Some(forward) = &cap.forward {
+                if let Err(e) = crate::execution::forward::Target::parse(&forward.url) {
+                    errors.push(format!("capabilities.{}.forward.url: {e}", cap.name));
                 }
             }
         }

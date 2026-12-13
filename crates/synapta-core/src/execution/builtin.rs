@@ -30,8 +30,8 @@ struct Echo;
 impl Executor for Echo {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
-            name: "system.echo",
-            description: "Returns the input unchanged.",
+            name: "system.echo".into(),
+            description: "Returns the input unchanged.".into(),
             input_schema: json!({"type": "object", "description": "Any JSON object."}),
             output_schema: json!({"type": "object", "properties": {"echo": {"type": "object"}}}),
         }
@@ -51,8 +51,9 @@ struct SystemInfo {
 impl Executor for SystemInfo {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
-            name: "system.info",
-            description: "Describes the node: id, name, type, protocol version, capabilities, configured resources.",
+            name: "system.info".into(),
+            description: "Describes the node: id, name, type, protocol version, capabilities, configured resources."
+                .into(),
             input_schema: json!({"type": "object", "properties": {}}),
             output_schema: json!({"type": "object"}),
         }
@@ -69,8 +70,8 @@ struct MathAdd;
 impl Executor for MathAdd {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
-            name: "math.add",
-            description: "Adds two numbers.",
+            name: "math.add".into(),
+            description: "Adds two numbers.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
@@ -113,9 +114,9 @@ const MAX_STEP_MS: u64 = 10_000;
 impl Executor for TestExecute {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
-            name: "test.execute",
+            name: "test.execute".into(),
             description:
-                "Runs a simulated, allow-listed test suite step by step, reporting progress. No host commands.",
+                "Runs a simulated, allow-listed test suite step by step, reporting progress. No host commands.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -181,8 +182,9 @@ const MAX_PROMPT_CHARS: usize = 8_192;
 impl Executor for AgentExecuteMock {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
-            name: "agent.execute",
-            description: "MOCK agent: acknowledges the prompt with a canned reply. No AI model is called in v0.0.1.",
+            name: "agent.execute".into(),
+            description: "MOCK agent: acknowledges the prompt with a canned reply. No AI model is called in v0.0.1."
+                .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {"prompt": {"type": "string", "maxLength": MAX_PROMPT_CHARS}},

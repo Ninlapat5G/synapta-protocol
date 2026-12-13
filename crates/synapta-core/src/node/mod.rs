@@ -1,5 +1,6 @@
 //! A running node: start-up wiring, the public [`NodeHandle`] API, and graceful shutdown.
 
+pub(crate) mod host;
 pub(crate) mod service;
 pub(crate) mod state;
 
@@ -16,12 +17,14 @@ use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::config::{ms, NodeConfig};
+use crate::config::{ms, NodeConfig, ResourceSource};
 use crate::discovery::link::{ensure_dialing, DialTarget};
 use crate::discovery::{flooding, server};
 use crate::error::{ErrorBody, ErrorCode};
 use crate::execution::builtin;
+use crate::execution::forward::Forward;
 use crate::execution::jobs::{JobLimits, JobManager};
+use crate::execution::Executor;
 use crate::execution::ExecutorRegistry;
 use crate::identity::NodeIdentity;
 use crate::protocol::message::{CapabilityAdvert, Event, InvokeResult, JobInfo, JobSubmitted, NodeAdvert, Request};
@@ -81,6 +84,10 @@ pub async fn start_with(config: NodeConfig, options: StartOptions) -> Result<Nod
     let extra_listen = listeners[1..].iter().map(|listener| listener.local_addr()).collect();
 
     let shutdown = CancellationToken::new();
+    let host = match config.resources.source {
+        ResourceSource::Host => Some(host::HostLoad::start(shutdown.clone())?),
+        ResourceSource::Config => None,
+    };
     let tasks = TaskTracker::new();
     let load_changed = Arc::new(Notify::new());
     let t = &config.timeouts;
@@ -111,6 +118,7 @@ pub async fn start_with(config: NodeConfig, options: StartOptions) -> Result<Nod
         incarnation: next_incarnation(&data_dir)?,
         executors,
         capabilities,
+        host,
         jobs,
         load_changed,
         tracer,
@@ -135,7 +143,8 @@ pub async fn start_with(config: NodeConfig, options: StartOptions) -> Result<Nod
     Ok(NodeHandle { state })
 }
 
-/// Pairs each configured capability with its built-in executor; unknown names are an error.
+/// Pairs each configured capability with its executor: a forward when the config gives one,
+/// else the built-in of that name. Unknown names are an error.
 fn offered_capabilities(config: &NodeConfig) -> Result<(ExecutorRegistry, Vec<CapabilityAdvert>), String> {
     let node_info = json!({
         "node_id": config.node.id,
@@ -148,17 +157,21 @@ fn offered_capabilities(config: &NodeConfig) -> Result<(ExecutorRegistry, Vec<Ca
             "cpu_percent": config.resources.cpu_percent,
             "memory_available_mb": config.resources.memory_available_mb,
             "max_concurrent_jobs": config.resources.max_concurrent_jobs,
-            "mocked": true,
+            "mocked": config.resources.source == ResourceSource::Config,
         },
     });
     let catalog = builtin::catalog(node_info);
     let mut executors = ExecutorRegistry::default();
     let mut adverts = Vec::new();
     for cap in &config.capabilities {
-        let executor = catalog
-            .iter()
-            .find(|e| e.spec().name == cap.name)
-            .ok_or_else(|| format!("capability {:?} has no executor in this build", cap.name))?;
+        let executor: Arc<dyn Executor> = match &cap.forward {
+            Some(forward) => Arc::new(Forward::new(&cap.name, forward)?),
+            None => catalog
+                .iter()
+                .find(|e| e.spec().name == cap.name)
+                .cloned()
+                .ok_or_else(|| format!("capability {:?} has no executor in this build", cap.name))?,
+        };
         let spec = executor.spec();
         adverts.push(CapabilityAdvert {
             name: spec.name.to_string(),
@@ -167,7 +180,7 @@ fn offered_capabilities(config: &NodeConfig) -> Result<(ExecutorRegistry, Vec<Ca
             output_schema: spec.output_schema,
             allow: cap.allow.clone(),
         });
-        executors.register(executor.clone());
+        executors.register(executor);
     }
     Ok((executors, adverts))
 }

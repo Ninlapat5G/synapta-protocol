@@ -28,7 +28,9 @@
   seed ใน config ไม่มีปัญหานี้ (ลองใหม่ทุก `seed_retry_ms` ตลอด) แต่ seed ที่ปฏิเสธเราถาวร (เช่นไม่อยู่ใน trust list) จะขึ้น log เตือนทุกรอบ
 
 ### Execution
-- executor ทั้งหมดเป็น mock · cpu/memory/availability เป็นค่าจาก config (`mocked: true`)
+- executor ในตัวเป็น mock ทั้งหมด งานจริงใช้ `forward` ส่งต่อให้โปรแกรมบนเครื่องเดียวกันทาง HTTP loopback (`execution/forward.rs`)
+  ผลลัพธ์ส่งกลับเมื่องานจบเท่านั้น ยังไม่มี progress ระหว่างทาง
+- cpu/memory อ่านจากเครื่องจริงเมื่อ `[resources] source = "host"` (ทุก 5 วินาที) ค่าเริ่มต้นยังเป็นค่าจาก config (`mocked: true`) สำหรับเทสต์และ Lab · availability ยังมาจาก config
 - delivery แบบ at-most-once — ไม่มี retry อัตโนมัติหลัง timeout (ตั้งใจ ดู `docs/routing.md`)
 - job event เป็น best effort (คิวเต็มทิ้งได้) สถานะสุดท้ายถามได้เสมอภายใน `job_retention_ms`
 - job ไม่ถูกเก็บลงดิสก์ — node restart แล้ว job หาย
@@ -48,7 +50,7 @@ daemon เริ่มทดสอบ TCP ข้ามเครื่องไ�
 1. ~~**Secure channel**~~ — **เสร็จใน v0.0.2:** Noise NN + ลายเซ็น Ed25519 บน handshake hash (`docs/protocol.md`)
 2. **TCP ข้ามเครื่อง** — โหนดฟังหลาย IP และค้นพบ peer จาก seed กับ signed advert ได้แล้ว
    ทดสอบ relay ข้ามเครื่องผ่าน Radmin แล้วรอบแรก ส่วนการดึงรายชื่อเครื่องจาก Connect และการทดสอบข้ามเครื่องบน LAN/Tailscale ยังอยู่ในเฟส pilot
-3. **ทรัพยากรจริง** — อ่าน cpu/memory จาก host (โหมด `mock` ยังคงไว้สำหรับเทสต์)
+3. ~~**ทรัพยากรจริง**~~ — **เสร็จใน v0.0.6:** `[resources] source = "host"` (โหมดค่าจาก config ยังคงไว้สำหรับเทสต์)
 4. **`script.execute`** — executor ที่รัน Syn-Script ใน sandbox ของตัวเอง พร้อมสิทธิ์ต่อ module ตาม `docs/language.md` §10 ของ Syn-Script
 5. **ขยายขนาด** — delta sync มีแล้ว; เพิ่ม pagination, ลด full mesh และ rate limit ต่อ peer
 6. **สิทธิ์ละเอียด** — scope ต่อ token / ต่อ agent, เพิกถอน key โดยไม่ต้อง restart

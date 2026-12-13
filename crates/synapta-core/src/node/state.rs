@@ -9,6 +9,7 @@ use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::host::HostLoad;
 use crate::config::NodeConfig;
 use crate::discovery::link::GaveUp;
 use crate::error::{ErrorBody, ErrorCode};
@@ -44,6 +45,8 @@ pub(crate) struct NodeState {
     /// What this node advertises, including access lists. Also the authority for authorising
     /// incoming calls, so advertised and enforced rules cannot drift apart.
     pub capabilities: Vec<CapabilityAdvert>,
+    /// The machine's real load, when `[resources] source = "host"`.
+    pub host: Option<Arc<HostLoad>>,
     pub jobs: JobManager,
     pub load_changed: Arc<Notify>,
     pub job_events: JobEventLog,
@@ -78,6 +81,8 @@ pub(crate) struct NodeStateParts {
     pub incarnation: u64,
     pub executors: ExecutorRegistry,
     pub capabilities: Vec<CapabilityAdvert>,
+    /// The machine's real load, when `[resources] source = "host"`.
+    pub host: Option<Arc<HostLoad>>,
     pub jobs: JobManager,
     pub load_changed: Arc<Notify>,
     pub tracer: Tracer,
@@ -109,6 +114,7 @@ impl NodeState {
             incarnation: parts.incarnation,
             executors: parts.executors,
             capabilities: parts.capabilities,
+            host: parts.host,
             jobs: parts.jobs,
             load_changed: parts.load_changed,
             tracer: parts.tracer,
@@ -155,12 +161,15 @@ impl NodeState {
             capabilities: self.capabilities.clone(),
             neighbors,
             resources: ResourceState {
-                cpu_percent: r.cpu_percent,
-                memory_available_mb: r.memory_available_mb,
+                cpu_percent: self.host.as_ref().map_or(r.cpu_percent, |h| h.cpu_percent()),
+                memory_available_mb: self
+                    .host
+                    .as_ref()
+                    .map_or(r.memory_available_mb, |h| h.memory_available_mb()),
                 active_jobs: self.jobs.active_count(),
                 max_concurrent_jobs: r.max_concurrent_jobs,
                 availability: r.availability,
-                mocked: true,
+                mocked: self.host.is_none(),
             },
         }
     }

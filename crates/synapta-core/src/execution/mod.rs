@@ -3,12 +3,16 @@
 //!
 //! Extension point: a future `script.execute` (Syn-Script runtime) or a real agent runtime is
 //! one more `Executor` registered here — routing, jobs and the wire protocol stay unchanged.
-//! No executor in v0.0.1 starts a host process; peers can only trigger the built-in mocks.
+//! The built-ins (`builtin.rs`) never touch the host. A capability with `forward` in the config
+//! (`forward.rs`) hands the job to a program on this machine, which decides what to do with it;
+//! this node never starts a process itself.
 
 pub mod builtin;
+pub mod forward;
 pub mod job_events;
 pub mod jobs;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -20,10 +24,11 @@ use crate::protocol::message::Event;
 use crate::protocol::NodeId;
 use crate::BoxFuture;
 
-/// Static description of a capability, advertised to peers and turned into UTCP tool schemas.
+/// Description of a capability, advertised to peers and turned into UTCP tool schemas. Built-in
+/// executors give fixed text; a forwarded capability (`forward.rs`) takes its name from the config.
 pub struct CapabilitySpec {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: Cow<'static, str>,
+    pub description: Cow<'static, str>,
     pub input_schema: Value,
     pub output_schema: Value,
 }
