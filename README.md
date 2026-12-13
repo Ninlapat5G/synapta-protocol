@@ -138,6 +138,20 @@ LAN, Radmin, Tailscale และ VPN อื่นใช้ TCP และ routing
 ใช้ `synapta --node data-a status` ดู peer และ IP ที่ประกาศ และ `synapta --node data-a explain math.add --target pilot-b` ดูจำนวน hop
 การตั้งค่า IP ของ listener อ่านตอนเริ่มโหนด ผลทดสอบจริงอยู่ใน [รายงานทดสอบ](docs/test-report.md#tcp-ข้ามเครื่อง-msi--app01-2026-11-29)
 
+### สิทธิ์ของแต่ละเครื่อง (ใช้แบบเดียวกันทั้ง node ที่รันเองและ SynaptaOS)
+
+| ชั้น | ใน `node.toml` | ถ้าไม่ได้สิทธิ์ |
+|---|---|---|
+| ต่อเข้ามาได้ไหม | `[[trust]]` (หรือบัตรจาก `[[trust_authority]]`) | ถูกปฏิเสธตั้งแต่ handshake (`untrusted_peer`) |
+| เรียกอะไรได้บ้าง | `allow` ใน `[[capabilities]]`: node id ที่เรียกได้, `"*"` = ทุกเครื่องที่ trust | ฝั่งผู้เรียกเห็นตั้งแต่เลือกเส้นทางว่า `not allowed` เครื่องตัวเองเรียกได้เสมอ |
+
+node ที่รันเองแก้สองส่วนนี้ในไฟล์ SynaptaOS เขียนไฟล์นี้ให้จากหน้า "งาน" (`[network.machines."<node id>"]` ใน config ของ OS):
+บล็อก = ไม่ใส่ใน `[[trust]]` · "เห็นกันแต่ส่งงานไม่ได้" = อยู่ใน `[[trust]]` แต่ไม่อยู่ใน `allow` ของ `agent.syn`
+
+ต่อ node ที่รันเองเข้ากับเครื่องที่มี SynaptaOS: ฝั่ง node ใส่ `[[trust]]` ด้วย `node_id` และ `public_key` ที่ `synapta-os info --json`
+บนเครื่องนั้นพิมพ์ให้ และ seed ไปที่ `<IP ของเครื่องนั้น>:7611` · ฝั่ง SynaptaOS ใส่ `[[network.peers]]` (`address`, `node`, `public_key`)
+ใน config ของ OS แล้วตั้งสิทธิ์ของมันในหน้า "งาน" ได้เหมือนเครื่องอื่น
+
 ### เทสต์กับ UTCP SDK ทางการ (Python)
 
 ```
