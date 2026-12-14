@@ -1,0 +1,12 @@
+{
+  "id": "protocol",
+  "name": "Synapta Protocol",
+  "description": "Finds other nodes and sends them work (synapta-node), with this node's own key.",
+  "kind": "service",
+  "os_api": "^0.1",
+  "run": { "command": "synapta-node", "args": ["run", "--config", "${data}/protocol/node.toml"] },
+  "autostart": false,
+  "provides": ["net.synapta-protocol"],
+  "permissions": ["jobs"],
+  "install_hint": "build synapta-node and synapta (cargo build --release -p synapta-node --bins) and put them on the PATH"
+}
